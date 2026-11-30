@@ -136,7 +136,7 @@ const
       %TAG%    日志前缀里的工程名（LWLog 里显示成 [工程名]）
     改动模板时记得两边同步：demo 是给框架开发者看的样本，这里是生成器。
     ------------------------------------------------------------------ }
-  cCommonLines: array[0..665] of string = (
+  cCommonLines: array[0..666] of string = (
     'unit upluginproc;',
     '{ %NAME% :: 进程级插件发现 / 路由 / 拉起 / 热更新（只有宿主链接本单元）',
     '',
@@ -290,6 +290,7 @@ const
     'var',
     '  fs, fd: TFileStream;',
     'begin',
+    '  {$ifdef UNIX}if SameText(ExtractFileExt(Src), ''.exe'') then exit;{$endif}',
     '  fs := TFileStream.Create(Src, fmOpenRead or fmShareDenyNone);',
     '  try',
     '    fd := TFileStream.Create(Dst, fmCreate);',

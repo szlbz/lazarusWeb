@@ -122,6 +122,7 @@ procedure CopyFileRaw(const ASrc, ADst: string);
 var
   fs, fd: TFileStream;
 begin
+  {$ifdef UNIX}if SameText(ExtractFileExt(ASrc), '.exe') then exit;{$endif}
   fs := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
   try
     fd := TFileStream.Create(ADst, fmCreate);
