@@ -49,7 +49,11 @@ function LWPWAHandle(ARequest: TFPHTTPConnectionRequest;
 implementation
 
 uses
-  DateUtils, SyncObjs, fpjson, jsonparser, base64, fphttpclient, openssl, lwrlog;
+  { ctypes 提供 csize_t：openssl 单元的长度参数统一用它。Windows 上 size_t
+    恰好等于 System 里的 SIZE_T（Pascal 不区分大小写）所以能编译，Linux 上
+    System 没有这个标识符，必须显式引入 ctypes 或改用 PtrUInt }
+  DateUtils, SyncObjs, fpjson, jsonparser, base64, fphttpclient, openssl,
+  ctypes, lwrlog;
 
 const
   LW_PWA_MAX_SUBS = 1000;
@@ -431,7 +435,7 @@ var
   ctx: PEVP_MD_CTX;
   pctx: PEVP_PKEY_CTX;
   der: array[0..255] of Byte;
-  derlen: size_t;
+  derlen: csize_t;
   raw: TRawSignature;
   header, payload, input, sigstr: RawByteString;
   subj, aud: string;
@@ -465,9 +469,16 @@ begin
   try
     if EVP_DigestSignInit(ctx, @pctx, EVP_sha256, nil, pkey) <> 1 then
       raise Exception.Create('VAPID 签名初始化失败（需要 OpenSSL 3 运行库）');
+    { 不用 EVP_DigestSign 一次性接口：FPC 3.2.x 的 openssl 单元没声明它
+      （3.3.1 才补上），Linux 上装的通常是 3.2.2。Init/Update/Final 三段式
+      在 3.2.2 与 3.3.x 都有，两边都能编。
+      der 用 256 字节栈缓冲，P-256 的 DER 签名最长 72 字节，够用。 }
+    if Length(input) = 0 then
+      raise Exception.Create('VAPID 签名失败');
+    if EVP_DigestSignUpdate(ctx, @input[1], Length(input)) <> 1 then
+      raise Exception.Create('VAPID 签名失败');
     derlen := SizeOf(der);
-    if (Length(input) = 0) or
-       (EVP_DigestSign(ctx, @der[0], @derlen, @input[1], Length(input)) <> 1) then
+    if EVP_DigestSignFinal(ctx, @der[0], @derlen) <> 1 then
       raise Exception.Create('VAPID 签名失败');
   finally
     EVP_MD_CTX_free(ctx);
