@@ -145,6 +145,7 @@ Linux 宿主上直接 `lazbuild` 各 demo 的 `.lpi` 即可；`build.sh` 与
 | `demos/dbaware` | **DB 感知控件全家桶**（TDBText/TDBListBox/TDBRadioGroup/TDBLookup*/TDBImage 数据感知实测；主窗体 87 个对象，`uAwareMain.lfm` 866 行） |
 | `demos/dialogs` | **对话框示例**（ShowMessage/MessageDlg/InputQuery/QuestionDlg/MessageBox/OpenDialog/SaveDialog） |
 | `demos/gallery` | **全功能画廊**（对标 uniGUI 全功能 Demo：12 页 60+ 控件 —— 标准控件/按钮/扩展输入/容器/网格/工具条/图表/HTML·PDF·上传/对话框/定时器/DB 感知/大表分页，`tests/t_gallery.py` 50 项回归） |
+| `demos/fastreport` | **FastReport 报表导出 PDF**（商业库 FastReport VCL 2024.1.1 FPC 版：`.fr3` 模板 + `TfrxDBDataset` 绑定 + 字体子集内嵌，`lwfastreport` 封装；**必须 `--ws=win32` 构建 + `LWProxyUseRealWidgetSet(True)`**，见坑 213） |
 | `docs/lazarusWeb控件属性映射表.md` | 控件/属性映射表 |
 | `docs/CONTROL_MATRIX.md` | **66 个可视控件的实测支持度矩阵**（自动生成） |
 | `docs/DB_AWARE_MATRIX.md` | **12 个 DB 感知控件的实测矩阵**（绑定/显示/同步/回写，自动生成） |
@@ -873,11 +874,15 @@ WebSocket 为什么 TCP 级透传、单点故障边界）见 **`docs/LOADBALANCE
 ## 路线图
 
 - ~~打印与导出~~ ✅ 已实现：`lwreport` 报表引擎（HTML 打印预览 / CSV / XLSX，
-  见 `demos/dbaware` 的报表中心）。FastReport 商业库本机没有、LazReport
-  与 LCL 预览窗/打印机强绑定（nogui 用不了），所以走浏览器打印引擎。
+  见 `demos/dbaware` 的报表中心）；商业库 **FastReport VCL 2024.1.1（FPC 版）**
+  也已接入（`lwfastreport` + `demos/fastreport`）：`.fr3` 模板服务端直出 PDF，
+  字体子集内嵌。注意它要求 `--ws=win32` 构建 + `LWProxyUseRealWidgetSet(True)`
+  （坑 213）。LazReport 与 LCL 预览窗/打印机强绑定（nogui 用不了），轻量场景
+  仍走浏览器打印引擎。
 - ~~WebSocket 替代长轮询~~ ✅ 已实现（`lwwebsocket`，`tests/t_ws.py`）
-- ~~服务端 PDF 直出~~ 暂以浏览器"另存为 PDF"代替（fcl-pdf 已验证可嵌入中文
-  TrueType 子集，但该版本 ToUnicode/页面输出尚不稳）
+- ~~服务端 PDF 直出~~ 有两条路：装 FastReport 时由 `lwfastreport` 直出
+  （`demos/fastreport`）；不装时仍以浏览器"另存为 PDF"代替
+  （fcl-pdf 已验证可嵌入中文 TrueType 子集，但该版本 ToUnicode/页面输出尚不稳）
 - ~~会话跨页签共享~~ ✅ 已实现（localStorage 复用 sid + `/lw/api/attach` +
   游标式推送队列，见上）
 - ~~集群/负载均衡~~ ✅ 双方案落地：**lwhyper 专用负载器**（见「专用负载均衡器」节，
