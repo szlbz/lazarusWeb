@@ -529,6 +529,12 @@ var
       else
         GCfg.LoginLockMin := k;
     end;
+    { 复杂密码开关：1/true/yes 开，其余关。默认关（见 InitConfig） }
+    if ini.Has(['complexpassword']) then
+    begin
+      val := LowerCase(Trim(ini.Str(['complexpassword'], '0')));
+      GCfg.ComplexPassword := (val = '1') or (val = 'true') or (val = 'yes');
+    end;
 
     { TLS（纯 FPC）：ssl=1 开 HTTPS；没给证书就自动生成自签证书 }
     if ini.Has(['ssl']) then
@@ -682,6 +688,8 @@ begin
   { 登录失败锁定默认 5 次 / 15 分钟；任一项设为 0 即关闭 }
   GCfg.LoginFailMax := 5;
   GCfg.LoginLockMin := 15;
+  { 复杂密码默认关闭：不配置时现有简单口令账号照常登录 }
+  GCfg.ComplexPassword := False;
   GCfg.AjaxCORS := False;
   GCfg.TrustProxy := False;
   { 服务模式强制无面板：accept 留在调用线程（worker 线程），

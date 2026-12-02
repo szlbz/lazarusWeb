@@ -79,6 +79,11 @@ type
       默认 5 次 / 15 分钟；成功登录即清零该 IP 的失败计数。 }
     LoginFailMax: Integer;
     LoginLockMin: Integer;
+    { 复杂密码开关（lwlogin 读取）：True 时登录口令必须长度 >= 8 且同时包含
+      大写字母、小写字母、数字、特殊符号，否则拒绝登录。默认 False，
+      不配置时行为与以前完全一致。SecureLogin 模式下浏览器上报的是摘要
+      而非原文，此时跳过该校验（见 lwlogin.TryLogin）。 }
+    ComplexPassword: Boolean;
     { /lw/ajax/* 回 Access-Control-Allow-Origin: *（给第三方站点直接调）}
     AjaxCORS: Boolean;
     { 部署在 nginx / Caddy 反代后面：客户端 IP 取 X-Forwarded-For 的第一段 }

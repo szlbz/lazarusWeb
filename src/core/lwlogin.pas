@@ -281,6 +281,37 @@ begin
   if LWCurrentSession <> nil then Result := LWCurrentSession.RemoteIP;
 end;
 
+{ 复杂密码规则：长度 >= 8，且大写字母、小写字母、数字、特殊符号四类齐全。
+  特殊符号按"非字母数字"计（含空格与标点）；UTF-8 中文按字节落入"其它"类。
+  只在 GCfg.ComplexPassword 开启且登录字段明文上报时由 TryLogin 调用 ——
+  SecureLogin 下服务端只拿到 SHA256 摘要，无从校验原文。 }
+function PasswordComplexOK(const APass: string): Boolean;
+var
+  i: Integer;
+  c: Char;
+  hasUpper, hasLower, hasDigit, hasOther: Boolean;
+begin
+  Result := False;
+  if Length(APass) < 8 then Exit;
+  hasUpper := False;
+  hasLower := False;
+  hasDigit := False;
+  hasOther := False;
+  for i := 1 to Length(APass) do
+  begin
+    c := APass[i];
+    if (c >= 'A') and (c <= 'Z') then
+      hasUpper := True
+    else if (c >= 'a') and (c <= 'z') then
+      hasLower := True
+    else if (c >= '0') and (c <= '9') then
+      hasDigit := True
+    else
+      hasOther := True;
+  end;
+  Result := hasUpper and hasLower and hasDigit and hasOther;
+end;
+
 constructor TLWLoginForm.CreateNew(AOwner: TComponent; Num: Integer);
 begin
   inherited CreateNew(AOwner, Num);
@@ -585,6 +616,25 @@ begin
       { 没有令牌就没有一次性挑战值，硬哈希只会让所有登录失败；
          退回明文并明确告警，而不是静默降级 }
       LWLogRaw('警告: SecureLogin=True 但登录窗体没有 TLWCaptcha，本次登录退回明文传输');
+  end;
+
+  { 复杂密码：1. 配置关闭 -> 完全跳过；2. 开启但 SecureLogin 生效 ->
+    浏览器上报的是 SHA256(令牌|口令)，不是原文，校验摘要没有意义且必然
+    误判，故跳过并告警（此时复杂度需由业务认证回调在解锁原文后校验）；
+    3. 明文上报 -> 规则校验，失败推 Toast 并拒绝，不计入失败次数
+    （这是输入格式问题，不是凭证猜测）。 }
+  if GCfg.ComplexPassword then
+  begin
+    if SecureLoginActive then
+      LWLogRaw('警告: ComplexPassword=1 但 SecureLogin 生效，口令以摘要上报，跳过复杂度校验')
+    else if not PasswordComplexOK(p) then
+    begin
+      { 验证码已在上一步消费掉，这里必须换一张，否则用户改好密码再提交
+        必然报"验证码错误"（和凭证失败分支保持一致） }
+      RefreshCaptcha;
+      PushToast('登录失败', '密码长度至少 8 位，且必须同时包含大写字母、小写字母、数字和特殊符号');
+      Exit;
+    end;
   end;
 
   ok := False;
