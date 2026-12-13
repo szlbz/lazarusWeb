@@ -482,6 +482,16 @@ var LW = (function () {
         sendEventHttp(payload);
     }
 
+    /* 硬件通道桥：与 alpine 同一份契约（lw-hw.js 认 fireById / sid） */
+    window['__lwHW'] = {
+        fireById: function (id, ev, extra) {
+            var n = S.nodes && S.nodes[id];
+            if (n) fire(n, ev, extra);
+        },
+        sid: function () { return S.sid || ''; },
+        renderer: 'ext'
+    };
+
     function fireChange(node, cmp) {
         fire(node, 'OnChange', { val: collectVal(cmp, node) });
     }
@@ -1431,6 +1441,16 @@ var LW = (function () {
                 cfg.hideTrigger = false;
                 cfg.width = node.w || 18;
                 return addTo(Ext.create('Ext.form.field.Number', cfg), ct);
+
+            case 'hardware':
+                /* TLWHardware：文案/按钮由 lw-hw.js 生成，这里只给一个容器 */
+                cfg.autoEl = {
+                    tag: 'div',
+                    html: (window.LWHW && window.LWHW.markup)
+                        ? window.LWHW.markup(node)
+                        : '<div style="display:none"></div>'
+                };
+                return addTo(Ext.create('Ext.Component', cfg), ct);
 
             default:
                 cfg.autoEl = {
@@ -2888,6 +2908,14 @@ var LW = (function () {
         } catch (e) { }
 
         if (isContainer(n)) syncChildren(cmp, n);
+
+        /* 第三方控件（LWRegisterControlKind 注册的 kind，如 hardware）在
+           创建时把属性烘进 HTML，上面的分支全是内建 kind，不会更新它 ——
+           服务端换了通道，页面还按旧通道工作。这里只转发节点，由控件自己
+           决定怎么重挂。 */
+        try {
+            if (n.kind === 'hardware' && window.LWHW && window.LWHW.refresh) window.LWHW.refresh(n);
+        } catch (e) { }
     }
 
     function buildGridColumns(n) {

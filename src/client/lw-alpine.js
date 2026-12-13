@@ -927,6 +927,14 @@ var LW = (function () {
 
     /* ---------------- 样式 ---------------- */
 
+    /* 硬件通道桥：lw-hw.js 只认这三个成员 —— fireById 与 fire 同构，
+       sid 供没有渲染层上下文时兜底。不把 S 或内部函数整体暴出去。 */
+    window['__lwHW'] = {
+        fireById: function (id, ev, extra) { fire(id, ev, extra); },
+        sid: function () { return S.sid || ''; },
+        renderer: 'alpine'
+    };
+
     function styleOf(node) {
         var f = node.font || {}, st = '';
         if (f.size) st += 'font-size:' + Math.round(f.size * 4 / 3) + 'px;';
@@ -2023,6 +2031,14 @@ var LW = (function () {
             case 'splitter':
                 return '<div class="lw-splitter"></div>';
 
+            case 'hardware':
+                /* TLWHardware（lwhardware 单元）：一条"连接 / 录制 / 状态"按钮行。
+                   按钮必须由浏览器渲染 —— WebHID/WebSerial 的 requestDevice
+                   只认用户手势，服务端 RunJS 里调会被直接拒绝。 */
+                return (window.LWHW && LWHW.markup)
+                    ? LWHW.markup(node)
+                    : '<div style="display:none"></div>';
+
             default:
                 return '<div class="lw-unknown" title="' + esc(node.cls || '') + '">' + esc(node.cls || node.kind) + '</div>';
         }
@@ -2874,19 +2890,16 @@ var LW = (function () {
         return true;
     }
 
-    /* 平面模式：模板头写 lw-tpl-mode:flat 时，该窗体不显示标题栏/边框/
-       缩放手柄，整块铺满视口；控件仍按 LFM 绝对坐标摆放，不重排。 */
-    function lwApplyFlatTpl(fm, tpl) {
-        var formId = fm.f.id;
-        var kids = S.E[formId];
+    /* 服务端 FlatMode 声明（f.flat）：模式由窗体属性决定，与视口宽度/
+       布局分支无关。只设置平面模式的外观与几何，不碰模板装饰层 ——
+       装饰层由 lwApplyFlatTpl 异步套用。这样建窗时模式即固定，
+       不会出现"窄窗读不到 .m.html 就退回浮窗"。
+       与 lw-tpl-mode 的区别：后者要等模板回包才决定模式，且随布局切换。 */
+    function lwSetFlatMode(fm) {
         var win = fm.el;
         var body = null;
-        var host;
         var i;
-        if (!kids || !win) return false;
-        host = lwTplHost(formId, tpl);
-        if (!host) { lwRevealForm(fm); return false; } /* 占位符对不上退回浮窗流程 */
-        lwClearFormTpl(fm);
+        if (!win || fm.flatMode) return;
         for (i = 0; i < win.children.length; i++) {
             if (win.children[i].classList &&
                 win.children[i].classList.contains('lw-win-body')) {
@@ -2899,12 +2912,8 @@ var LW = (function () {
         win.classList.remove('lw-max');
         win.style.left = '0px';
         win.style.top = '0px';
-        /* 平面模式**不能**把窗宽压成视口宽：模板只是装饰层，控件仍按设计期
-           绝对坐标摆放，而页签页（alClient）/容器会跟着窗宽收缩 —— 设计坐标
-           x>窗宽 的控件被页签页内部裁掉，滚都滚不到，用户点不到（坑 181，
-           与坑 179 同族）。这里与窗口模式统一：窗宽高取
-           max(设计值, 视口值)，超出部分由 #lw-root 平移查看。窄屏不再"整页
-           自适应"，但控件不会被裁。 */
+        /* 窗宽高取 max(设计值, 视口值)，超出部分由 #lw-root 平移查看：
+           控件按设计期绝对坐标摆放，压窄会让页签页内部裁掉右侧控件（坑 181） */
         win.style.width = Math.max(fm.f.w || 300, window.innerWidth) + 'px';
         win.style.height = Math.max(fm.f.h || 400, window.innerHeight) + 'px';
         if (body) {
@@ -2912,14 +2921,35 @@ var LW = (function () {
             body.style.overflow = 'auto';
         }
         fm.savedPos = null;
-        if (!lwApplyTplHost(fm, tpl, 'flat', host)) { lwRevealForm(fm); return false; }
         fm.flatMode = true;
+        themeEntrySync(fm);   /* 标题栏隐藏了：主题入口改挂浮钮 */
+    }
+
+    /* 平面模式：套用模板装饰层。模板头 lw-tpl-mode:flat 是旧客户端的
+       模式入口（保留兼容）；新客户端以服务端 f.flat 为准，模式已由
+       lwSetFlatMode 固定，模板只作装饰。tpl 为空时套一层空装饰，
+       没有模板文件的窗体也能保持平面。 */
+    function lwApplyFlatTpl(fm, tpl) {
+        var formId = fm.f.id;
+        var kids = S.E[formId];
+        var host;
+        if (!kids || !fm.el) return false;
+        lwSetFlatMode(fm);
+        if (tpl) {
+            host = lwTplHost(formId, tpl);
+            if (!host) { lwRevealForm(fm); return false; } /* 占位符对不上退回浮窗流程 */
+        } else {
+            host = document.createElement('div');
+            host.className = 'lw-tpl';
+            host.setAttribute('data-lw-form', formId);
+        }
+        lwClearFormTpl(fm);
+        if (!lwApplyTplHost(fm, tpl || '', 'flat', host)) { lwRevealForm(fm); return false; }
         /* 窗比视口宽时需要平移滚动（桌面视口一般装得下，只在移动布局开）。
            这里用 lwLayoutNow() 而不是 layoutState：冷启动时模板回包可能早于
            首次 lwApplyLayout，那时 layoutState 还是 null，会漏开平移。 */
         if (lwLayoutNow() === 'mobile') fm.tplFallback = true;
         lwRevealForm(fm);
-        themeEntrySync(fm);   /* 标题栏隐藏了：主题入口改挂浮钮 */
         lwUpdatePan();
         return true;
     }
@@ -2969,6 +2999,33 @@ var LW = (function () {
         var fname;
         var fseq;
         if (!kids || !win) return;
+
+        /* 服务端 TLWForm.FlatMode=True（f.flat）：模式已由服务端声明，
+           优先于模板标记与布局分支，且不再随布局切换改变。
+           模板仍按当前布局拉取作装饰层；没有模板时套空装饰保持平面。 */
+        if (fm.f.flat === true) {
+            lwSetFlatMode(fm);
+            if (fm.flatMode && fm.tplApplied) return;
+            fname = fm.f.name || String(formId);
+            fm.tplSeq = (fm.tplSeq || 0) + 1;
+            fseq = fm.tplSeq;
+            fm.tplPending = true;
+            if (mode === 'mobile') {
+                lwFetchTpl(fname, '.m.html', function (mtpl) {
+                    if (fseq !== fm.tplSeq || !S.forms[formId]) return;
+                    fm.tplPending = false;
+                    lwApplyFlatTpl(fm, mtpl);
+                });
+            } else {
+                lwFetchTpl(fname, '.html', function (tpl) {
+                    if (fseq !== fm.tplSeq || !S.forms[formId]) return;
+                    fm.tplPending = false;
+                    lwApplyFlatTpl(fm, tpl);
+                });
+            }
+            return;
+        }
+
         if (!fm.tplChecked) {
             fname = fm.f.name || String(formId);
             fm.tplChecked = true;
@@ -4292,6 +4349,14 @@ var LW = (function () {
             var body = containerBody(el, n.kind);
             if (body) syncChildren({ body: body, winId: S.WIN[id], flow: (n.kind === 'toolbar'), parentKind: n.kind, parentId: id }, n);
         }
+
+        /* 第三方控件（LWRegisterControlKind 注册的 kind，如 hardware）在
+           创建时把属性烘进 HTML，上面的分支全是内建 kind，不会更新它 ——
+           服务端换了通道，页面还按旧通道工作。这里只转发节点，由控件自己
+           决定怎么重挂。 */
+        try {
+            if (n.kind === 'hardware' && window.LWHW && window.LWHW.refresh) window.LWHW.refresh(n);
+        } catch (e) { }
     }
 
     /* ---------------- 增量补丁（服务端 --patch=1） ----------------
