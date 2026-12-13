@@ -1,0 +1,10 @@
+{
+  "id": "kb-generic",
+  "label": "键盘模拟读卡器（通用）",
+  "kind": "keyboard",
+  "suffix": "\r",
+  "minLen": 8,
+  "maxGapMs": 120,
+  "pattern": "^[0-9A-Za-z]{8,40}$",
+  "fields": [ { "name": "cardNo", "source": "text" } ]
+}

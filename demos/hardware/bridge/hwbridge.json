@@ -1,0 +1,46 @@
+{
+  "port" : 8737,
+  "allowOrigins" : [
+    "http://127.0.0.1:8117",
+    "http://localhost:8117"
+  ],
+  "devices" : [
+    {
+      "id" : "idcard-mock",
+      "label" : "身份证读卡器（模拟，无需硬件）",
+      "backend" : "mock",
+      "enabled" : true,
+      "delayMs" : 700,
+      "fields" : {
+        "name" : "张三",
+        "gender" : "男",
+        "nation" : "汉",
+        "birth" : "19900101",
+        "addr" : "北京市东城区东华门街道示例路 1 号",
+        "idNo" : "110101199001011234",
+        "agency" : "示例市公安局",
+        "validFrom" : "20200101",
+        "validTo" : "20400101"
+      }
+    },
+    {
+      "id" : "idcard-cmd",
+      "label" : "身份证读卡器（命令行包装，示例）",
+      "backend" : "cmd",
+      "enabled" : false,
+      "run" : "C:\\vendor\\readcard.exe",
+      "timeoutMs" : 8000,
+      "args" : [
+        "--json"
+      ]
+    },
+    {
+      "id" : "idcard-dll",
+      "label" : "身份证读卡器（DLL 包装，示例）",
+      "backend" : "dll",
+      "enabled" : false,
+      "run" : "C:\\vendor\\lwhw_idcard.dll",
+      "timeoutMs" : 10000
+    }
+  ]
+}

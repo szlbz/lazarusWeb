@@ -1,0 +1,9 @@
+{
+  "id": "bridge-generic",
+  "label": "本地硬件桥（T5，需先启动 hwbridge.exe）",
+  "kind": "local",
+  "bridge": "http://127.0.0.1:8737",
+  "device": "idcard-mock",
+  "fields": [ { "name": "name" },
+              { "name": "cardNo", "from": "idNo" } ]
+}

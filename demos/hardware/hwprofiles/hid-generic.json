@@ -1,0 +1,9 @@
+{
+  "id": "hid-generic",
+  "label": "USB HID 读卡器（通用）",
+  "kind": "hid",
+  "filters": [],
+  "steps": [ { "op": "write", "hex": "02 00" },
+             { "op": "read", "timeoutMs": 800, "minBytes": 4 } ],
+  "fields": [ { "name": "cardNo", "offset": 4, "len": 10, "ascii": true, "trim": " 0" } ]
+}

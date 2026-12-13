@@ -1,0 +1,6 @@
+hwbridge 1.0  ·  本地硬件桥（页面 -> 本机 -> 厂商 DLL）
+  监听        http://127.0.0.1:8737
+  配置        C:\lazarusWeb\demos\hardware\bridge\hwbridge.json
+  白名单      http://127.0.0.1:8117,http://localhost:8117
+  设备        3 个
+    idcard-mock  

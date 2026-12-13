@@ -1,0 +1,377 @@
+object HardwareForm: THardwareForm
+  Left = 0
+  Top = 0
+  Caption = '演示 · 浏览器本地硬件接入（读卡器 / 高拍仪）'
+  ClientHeight = 780
+  ClientWidth = 1010
+  Color = clBtnFace
+  Font.Charset = GB2312_CHARSET
+  Font.Color = clWindowText
+  Font.Height = -12
+  Font.Name = 'Microsoft YaHei'
+  Font.Style = []
+  OnCreate = FormCreate
+  ExplicitWidth = 1010
+  ExplicitHeight = 780
+  object lblTitle: TLabel
+    Left = 12
+    Top = 8
+    Width = 320
+    Height = 22
+    Caption = '浏览器本地硬件接入'
+    Font.Height = -17
+    Font.Style = [fsBold]
+    ParentFont = False
+  end
+  object lblSub: TLabel
+    Left = 12
+    Top = 34
+    Width = 900
+    Height = 18
+    Caption = 
+      '能力分层：T0 键盘模拟 / T1 WebHID / T2 WebSerial / T4 WebUSB；型号未知的设备用 profile ' +
+      '声明协议，抓包可生成草稿'
+    Font.Color = clGray
+    ParentFont = False
+  end
+  object gbEnv: TGroupBox
+    Left = 12
+    Top = 62
+    Width = 486
+    Height = 176
+    Caption = ' 当前环境（浏览器能力探测） '
+    TabOrder = 0
+    object htmlEnv: TLWHTMLFrame
+      Left = 8
+      Top = 20
+      Width = 470
+      Height = 148
+    end
+  end
+  object gbDev: TGroupBox
+    Left = 12
+    Top = 248
+    Width = 486
+    Height = 222
+    Caption = ' 设备通道 '
+    TabOrder = 1
+    object lblKind: TLabel
+      Left = 12
+      Top = 26
+      Width = 30
+      Height = 16
+      Caption = '通道'
+    end
+    object lblProf: TLabel
+      Left = 252
+      Top = 26
+      Width = 42
+      Height = 16
+      Caption = 'Profile'
+    end
+    object lblDev: TLabel
+      Left = 12
+      Top = 90
+      Width = 218
+      Height = 16
+      Caption = '设备：—'
+    end
+    object lblDev2: TLabel
+      Left = 240
+      Top = 90
+      Width = 232
+      Height = 16
+      Caption = '设备二：—'
+    end
+    object lblCard: TLabel
+      Left = 12
+      Top = 112
+      Width = 218
+      Height = 18
+      Caption = '卡号：—'
+      Font.Height = -13
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblCard2: TLabel
+      Left = 240
+      Top = 112
+      Width = 232
+      Height = 18
+      Caption = '卡号二：—'
+      Font.Height = -13
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblName: TLabel
+      Left = 12
+      Top = 134
+      Width = 218
+      Height = 16
+      Caption = '姓名：—'
+    end
+    object lblName2: TLabel
+      Left = 240
+      Top = 134
+      Width = 232
+      Height = 16
+      Caption = '姓名二：—'
+    end
+    object lblHint2: TLabel
+      Left = 12
+      Top = 158
+      Width = 462
+      Height = 52
+      AutoSize = False
+      Caption = '当前通道：键盘模拟'
+      Font.Color = clGray
+      ParentFont = False
+      WordWrap = True
+    end
+    object cboKind: TComboBox
+      Left = 48
+      Top = 22
+      Width = 190
+      Height = 24
+      Style = csDropDownList
+      Items.Strings = (
+        '键盘模拟（T0，任何浏览器）'
+        'USB HID（T1，需 https）'
+        '串口（T2，需 https）'
+        'USB（T4，需 WinUSB 驱动）'
+        '本地硬件桥（T5，需先启动 hwbridge.exe）')
+      ItemIndex = 0
+      TabOrder = 0
+      OnChange = cboKindChange
+    end
+    object cboProfile: TComboBox
+      Left = 300
+      Top = 22
+      Width = 172
+      Height = 24
+      Style = csDropDownList
+      ItemIndex = -1
+      TabOrder = 1
+      OnChange = cboProfileChange
+    end
+    object hwMain: TLWHardware
+      Left = 12
+      Top = 54
+      Width = 218
+      Height = 26
+      Caption = '连接主通道'
+      AutoStart = True
+      OnData = hwMainData
+    end
+    object hwSecond: TLWHardware
+      Left = 240
+      Top = 54
+      Width = 232
+      Height = 26
+      Caption = '连接副通道'
+      AutoStart = False
+      OnData = hwSecondData
+    end
+  end
+  object gbProf: TGroupBox
+    Left = 504
+    Top = 62
+    Width = 494
+    Height = 408
+    Caption = ' Profile 管理（hwprofiles\*.json） '
+    TabOrder = 2
+    object lblList: TLabel
+      Left = 10
+      Top = 22
+      Width = 40
+      Height = 16
+      Caption = '名称'
+    end
+    object lblPHint: TLabel
+      Left = 10
+      Top = 286
+      Width = 196
+      Height = 110
+      AutoSize = False
+      Caption = 
+        '点左侧名称载入 JSON；改 offset/len/encoding 与报文对齐后保存。'#13#10'录制生成的草稿字段是猜的，需要按实际报文核对。'
+      Font.Color = clGray
+      ParentFont = False
+      WordWrap = True
+    end
+    object lstProfiles: TListBox
+      Left = 10
+      Top = 40
+      Width = 196
+      Height = 140
+      ItemHeight = 18
+      TabOrder = 0
+      OnClick = lstProfilesClick
+    end
+    object btnReload: TButton
+      Left = 10
+      Top = 188
+      Width = 60
+      Height = 26
+      Caption = '刷新'
+      TabOrder = 1
+      OnClick = btnReloadClick
+    end
+    object btnNew: TButton
+      Left = 76
+      Top = 188
+      Width = 60
+      Height = 26
+      Caption = '新建'
+      TabOrder = 2
+      OnClick = btnNewClick
+    end
+    object btnDel: TButton
+      Left = 142
+      Top = 188
+      Width = 64
+      Height = 26
+      Caption = '删除'
+      TabOrder = 3
+      OnClick = btnDelClick
+    end
+    object edName: TEdit
+      Left = 10
+      Top = 220
+      Width = 196
+      Height = 24
+      TabOrder = 4
+    end
+    object btnSave: TButton
+      Left = 10
+      Top = 252
+      Width = 60
+      Height = 26
+      Caption = '保存'
+      TabOrder = 5
+      OnClick = btnSaveClick
+    end
+    object btnDraft: TButton
+      Left = 76
+      Top = 252
+      Width = 130
+      Height = 26
+      Caption = '用录制草稿填充'
+      TabOrder = 6
+      OnClick = btnDraftClick
+    end
+    object mmoProfile: TMemo
+      Left = 216
+      Top = 22
+      Width = 266
+      Height = 374
+      Font.Charset = DEFAULT_CHARSET
+      Font.Height = -12
+      Font.Name = 'Consolas'
+      Font.Style = []
+      ParentFont = False
+      ScrollBars = ssBoth
+      TabOrder = 7
+      WordWrap = False
+    end
+  end
+  object gbBridge: TGroupBox
+    Left = 12
+    Top = 478
+    Width = 486
+    Height = 112
+    Caption = ' 本地硬件桥（T5）读到的证件 '
+    TabOrder = 6
+    object lblBridge: TLabel
+      Left = 10
+      Top = 22
+      Width = 466
+      Height = 16
+      Caption = '桥：—'
+      Font.Color = clGray
+      ParentFont = False
+    end
+    object lblIdName: TLabel
+      Left = 10
+      Top = 42
+      Width = 466
+      Height = 20
+      Caption = '姓名：—'
+      Font.Height = -15
+      Font.Style = [fsBold]
+      ParentFont = False
+    end
+    object lblIdNo: TLabel
+      Left = 10
+      Top = 66
+      Width = 466
+      Height = 18
+      Caption = '身份证号：—'
+      Font.Height = -13
+      ParentFont = False
+    end
+  end
+  object gbPhoto: TGroupBox
+    Left = 504
+    Top = 478
+    Width = 494
+    Height = 164
+    Caption = ' 高拍仪 / 摄像头（TLWCamera 复用） '
+    TabOrder = 3
+    object lblPhotoHint: TLabel
+      Left = 336
+      Top = 24
+      Width = 146
+      Height = 120
+      AutoSize = False
+      Caption = 
+        '移动端唤起系统相机；桌面安全上下文用页面内取景，否则回退选文件。照片由服务端落盘、浏览器本地预览。'
+      Font.Color = clGray
+      ParentFont = False
+      WordWrap = True
+    end
+    object camPhoto: TLWCamera
+      Left = 12
+      Top = 24
+      Width = 120
+      Height = 28
+      Caption = '拍照…'
+      PreviewImage = 'imgPhoto'
+      OnCapture = camPhotoCapture
+    end
+    object imgPhoto: TImage
+      Left = 144
+      Top = 20
+      Width = 180
+      Height = 132
+      Stretch = True
+    end
+  end
+  object mmoLog: TMemo
+    Left = 12
+    Top = 598
+    Width = 486
+    Height = 140
+    ReadOnly = True
+    ScrollBars = ssVertical
+    TabOrder = 4
+  end
+  object btnClearLog: TButton
+    Left = 12
+    Top = 744
+    Width = 80
+    Height = 26
+    Caption = '清空日志'
+    TabOrder = 5
+    OnClick = btnClearLogClick
+  end
+  object lblStatus: TLabel
+    Left = 100
+    Top = 749
+    Width = 400
+    Height = 16
+    Caption = '就绪'
+    Font.Color = clGray
+    ParentFont = False
+  end
+end

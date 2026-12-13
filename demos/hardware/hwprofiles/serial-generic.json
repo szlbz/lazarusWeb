@@ -1,0 +1,8 @@
+{
+  "id": "serial-generic",
+  "label": "串口读卡器（通用）",
+  "kind": "serial",
+  "baud": 9600, "dataBits": 8, "parity": "none", "stopBits": 1,
+  "steps": [ { "op": "read", "timeoutMs": 1200, "until": "0D" } ],
+  "fields": [ { "name": "cardNo", "offset": 1, "len": 10, "ascii": true, "trim": " 0" } ]
+}
