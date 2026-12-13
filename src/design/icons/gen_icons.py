@@ -139,3 +139,67 @@ d.ellipse([7, 10, 16, 19], fill=LBLUE, outline=DBLUE)     # 镜头外圈
 d.ellipse([9, 12, 14, 17], fill=DBLUE)                    # 镜片
 d.rectangle([17, 9, 20, 11], fill=GREEN)                  # 拍摄指示
 save(img, 'TLWCamera')
+
+# ---- 数据感知树：树形结构 + 右下角数据库圆桶 ----
+def db_cylinder(d, x0, y0, x1, y1, color, dark):
+    """竖放的数据库柱体。24px 下椭圆轮廓容易碎成马赛克，
+    这里用纯色填充 + 顶盖 + 两条横线分层，轮廓只留给顶盖。"""
+    ry = max(2, (x1 - x0) // 4)
+    d.rectangle([x0, y0 + ry, x1, y1 - ry], fill=color)
+    d.ellipse([x0, y0, x1, y0 + 2 * ry], fill=color)
+    d.ellipse([x0, y1 - 2 * ry, x1, y1], fill=color)
+    d.ellipse([x0, y0 + 1, x1, y0 + 2 * ry - 1], outline=dark)
+    d.line([x0, y0 + ry + 2, x1, y0 + ry + 2], fill=dark)
+    d.line([x0, y0 + ry + 5, x1, y0 + ry + 5], fill=dark)
+
+def tree_bit(d, x, y, color, dark):
+    """一个树节点：小方块"""
+    d.rectangle([x, y, x + 3, y + 3], fill=color, outline=dark)
+
+# TLWDBTreeView：左边一棵三层小树，右下数据库
+img, d = canvas()
+d.rectangle([1, 3, 13, 21], fill=WHITE, outline=DBLUE)     # 树面板
+d.rectangle([1, 3, 13, 6], fill=BLUE)                      # 标题条
+tree_bit(d, 2, 9, BLUE, DBLUE)                             # 根
+tree_bit(d, 7, 8, LBLUE, DBLUE)                            # 子 1
+tree_bit(d, 7, 14, LBLUE, DBLUE)                           # 子 2
+d.line([5, 10, 5, 16], fill=DBLUE)                         # 竖干
+d.line([5, 10, 6, 10], fill=DBLUE)
+d.line([5, 16, 6, 16], fill=DBLUE)
+d.line([10, 9, 12, 9], fill=GRAY)                          # 文字
+d.line([10, 15, 12, 15], fill=GRAY)
+db_cylinder(d, 15, 13, 21, 22, GREEN, (58, 116, 50, 255))  # 数据库
+save(img, 'TLWDBTreeView')
+
+# TLWDBVirtualTreeView：树形缩进 + 多列表格 + 数据库
+img, d = canvas()
+d.rectangle([1, 3, 15, 20], fill=WHITE, outline=DBLUE)     # 表格
+d.rectangle([1, 3, 15, 6], fill=BLUE)                      # 列头
+d.line([7, 3, 7, 20], fill=LBLUE)                          # 列分隔
+d.line([11, 3, 11, 20], fill=LBLUE)
+for y in (10, 14, 17):                                     # 行线
+    d.line([1, y, 15, y], fill=LGRAY)
+# 第 1 行：展开箭头 + 缩进，第 2/3 行缩进更深
+d.polygon([(2, 7), (2, 10), (5, 8)], fill=DBLUE)           # 展开三角
+d.line([6, 8, 7, 8], fill=GRAY)
+d.line([8, 8, 10, 8], fill=GRAY)                           # 第 2 列
+d.line([13, 8, 14, 8], fill=GRAY)                          # 第 3 列
+d.line([5, 12, 10, 12], fill=GRAY)                         # 子行
+d.line([5, 15, 10, 15], fill=LGRAY)
+d.line([13, 12, 14, 12], fill=LGRAY)
+db_cylinder(d, 16, 12, 22, 22, ORANGE, (176, 108, 20, 255))
+save(img, 'TLWDBVirtualTreeView')
+
+
+# ---- TLWHardware：磁条卡 + 右侧三条感应波 + 绿色指示灯 ----
+# 图标要表达"外部设备把数据送进页面"，不是某一种读卡器，
+# 所以画成"卡片 + 无线信号"，串口/高拍仪也说得通。
+img, d = canvas()
+d.rectangle([1, 8, 14, 17], fill=WHITE, outline=DBLUE)     # 卡片
+d.rectangle([1, 10, 14, 12], fill=BLUE)                    # 磁条
+d.rectangle([3, 14, 5, 15], fill=DBLUE)                    # 芯片
+d.line([7, 14, 12, 14], fill=GRAY)                         # 卡号占位
+for r in (2, 4, 6):                                        # 感应波
+    d.arc([17 - r, 12 - r, 17 + r, 12 + r], -55, 55, fill=DBLUE)
+d.ellipse([15, 18, 18, 21], fill=GREEN)                    # 指示灯
+save(img, 'TLWHardware')
