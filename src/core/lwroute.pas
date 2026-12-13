@@ -516,10 +516,11 @@ end;
   此列 —— 状态在插件会话里，必须代理回插件 }
 function LWRouteStaticLocal(const APath: string): string;
 const
-  STATIC_ASSETS: array[0..9] of string = (
+  STATIC_ASSETS: array[0..10] of string = (
     '/lw/lw.js', '/lw/lw.css', '/lw/lw-alpine.js', '/lw/lw-alpine.css',
     '/lw/alpine.min.js', '/lw/manifest.webmanifest', '/lw/sw.js',
-    '/lw/pwa.js', '/lw/icon-192.png', '/lw/icon-512.png');
+    '/lw/pwa.js', '/lw/icon-192.png', '/lw/icon-512.png',
+    '/lw/lw-hw.js');
 var
   rest: string;
   slash, i: Integer;

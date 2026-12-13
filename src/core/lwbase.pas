@@ -245,7 +245,10 @@ begin
     { TCustomEditButton 的"…"按钮（TFileNameEdit 等，TNotifyEvent，安全） }
     (AName = 'OnButtonClick') or
     { TLWColorPicker 的选色事件（TNotifyEvent，单参数，安全） }
-    (AName = 'OnColorChange');
+    (AName = 'OnColorChange') or
+    { TLWHardware 的数据到达（TNotifyEvent，单参数，安全）。
+      数据本身走 val 回写进控件的 Fields，事件里只读字段表 }
+    (AName = 'OnData');
 end;
 
 function ColorIsSystem(C: TColor): Boolean;

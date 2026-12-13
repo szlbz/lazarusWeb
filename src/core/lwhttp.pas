@@ -1348,6 +1348,7 @@ begin
   begin
     Result := Result + LineEnding + '<script src="' + ABase + 'ext/' + ver + '/build/packages/charts/classic/charts.js"></script>';
   end;
+  Result := Result + LineEnding + '<script src="' + ABase + 'lw/lw-hw.js?v=' + LW_VERSION + '"></script>';
   Result := Result + LineEnding + '<script src="' + ABase + 'lw/lw.js?v=' + LW_VERSION + '"></script>';
   Result := Result + LineEnding + '<script>window.__LW_LANG={"code":"' + LWLangGet +
     '","t":' + LWLangJsonFor(LWLangGet, FCfg.Root) + '};</script>';
@@ -1389,6 +1390,7 @@ begin
   s := s + LineEnding + '<link rel="stylesheet" href="' + ABase + 'lw/lw-alpine.css?v=' + LW_VERSION + '">';
   s := s + LineEnding + '<script src="' + ABase + 'lw/alpine.min.js" defer></script>';
   s := s + LineEnding + '<script>window.__LW_LANG={"code":"' + lang + '","t":' + dict + '};</script>';
+  s := s + LineEnding + '<script src="' + ABase + 'lw/lw-hw.js?v=' + LW_VERSION + '"></script>';
   s := s + LineEnding + '<script src="' + ABase + 'lw/lw-alpine.js?v=' + LW_VERSION + '"></script>';
   s := s + LineEnding + '</head><body>';
   s := s + LineEnding + '<div id="lw-busy" x-data x-show="$store.lw.busy > 0" style="display:none"></div>';
@@ -2454,7 +2456,8 @@ begin
     Exit;
   end;
 
-  if (p = '/lw/lw.js') or (p = '/lw/lw.css') or
+  if (p = '/lw/lw.js') or (p = '/lw/lw-hw.js') or (p = '/lw/lw.css') or
+
      (p = '/lw/lw-alpine.js') or (p = '/lw/lw-alpine.css') or
      (p = '/lw/alpine.min.js') then
   begin
