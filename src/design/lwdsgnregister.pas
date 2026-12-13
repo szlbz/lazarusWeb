@@ -87,7 +87,8 @@ uses
     后者在 lwvst 包（GUI 专属，VirtualTreeView + 真 GDI）里，由该包以
     -dLW_VIRTUALTREEVIEW 编译，这里直接用它的 ppu，本包不再需要该宏。 }
   lwdbgrid, lwdbnav, lwchart, lwui, lwweb, lwreport, lwsidemenu,
-  lwdbtree, lwdbvst;
+  lwdbtree, lwdbvst,
+  lwhardware;
 
 const
   sLWProjectName = 'lazarusWeb Application';
@@ -1641,6 +1642,11 @@ begin
       可设 TextFields 显示多列（如 'name;id;note'）。 }
     TLWDBTreeView,
     TLWDBVirtualTreeView,
+    { 浏览器本地硬件通道（读卡器 / 高拍仪 / 串口 / 自定义 HID）：
+      Kind 选通道，Profile 指到 hwprofiles\*.json（或直接贴 JSON），
+      OnData 里用 hw.Field('cardNo') 取字段。HID/Serial/USB 三条
+      要 https + Chromium；键盘模拟通道任何浏览器、http 都能用。 }
+    TLWHardware,
     { 左侧折叠菜单。它是 TMenu 的后裔（非可视组件）：
       - 拖到窗体上落在非可视组件栏，选中后可在对象观察器里改
         SideWidth / ItemHeight / HeaderCaption / FirstGroupOpen；
@@ -1666,7 +1672,7 @@ initialization
         icons/TLWDBGrid.png icons/TLWDBNavigator.png icons/TLWChart.png
         icons/TLWGauge.png icons/TLWColorPicker.png icons/TLWHTMLFrame.png
         icons/TLWPDFFrame.png icons/TLWSideMenu.png icons/TLWCaptcha.png
-        icons/TLWCamera.png icons/TLWDBTreeView.png
+        icons/TLWCamera.png icons/TLWDBTreeView.png icons/TLWHardware.png
         icons/TLWDBVirtualTreeView.png }
   {$I lwdesign_icons.lrs}
 
