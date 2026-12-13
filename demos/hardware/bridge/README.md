@@ -148,9 +148,21 @@ profile 形如：
 
 ## 七、已知限制
 
-- **https 页面对 `http://127.0.0.1` 的请求**在 Chromium 可用（桥回了
-  `Access-Control-Allow-Private-Network`），Firefox / Safari 更保守，可能直接拦；
-  同机用 `localhost` 访问可规避。拦掉时页面会显示原因，不会白屏。
+- **https 页面对 `http://127.0.0.1` 的请求**在 Chromium 里要**权限**，不是靠响应头：
+  Chrome 142 起默认强制 Local Network Access，"公网页面 → 回环地址"必须由用户
+  授予 `loopback-network`（145 前叫 `local-network-access`），首次弹提示、允许后
+  正常。**旧的 PNA 预检头（`Access-Control-Allow-Private-Network`）已废弃、从未真正
+  强制**；桥仍然发这个头（对老客户端无害），但新代码不要依赖它。
+  · 页面本身就开在 `127.0.0.1` / `localhost` 时，两端口同级，不触发检查；
+  · `http://` 页面（非安全上下文）权限**一律拒绝，连提示都没有** —— 这是"突然全挂"
+    最常见的根因；
+  · `lw-hw.js` 在权限为 `prompt` 时只显示"待授权"、不预先打请求，等用户点
+    "读取一次"再由手势触发授权；
+  · 自管终端可用企业策略 `LocalNetworkAccessAllowedForUrls` 预授权（只管顶级文档）；
+  · 服务端唯一要保证的是：所有响应（含 4xx/5xx）都带 `Access-Control-Allow-Origin`
+    与 `Vary: Origin`，否则权限失败和 CORS 失败在控制台里长得一模一样。
+- **Firefox / Safari 更保守**，可能直接拦 https 页面里的 http 子资源，表现为
+  `fetch` 抛 `TypeError`；同机用 `localhost` 访问可规避。拦掉时页面会显示原因，不会白屏。
 - 桥与页面必须**同一台机器**（`127.0.0.1` 是页面所在机器的回环）。
   页面在远端服务器上也要如此 —— 这不影响，桥本来就装在客户机上。
 - 一次 `/exec` 是同步请求：读卡慢的设备把 `timeoutMs` 调大，别指望排队机制。

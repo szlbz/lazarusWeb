@@ -143,4 +143,4 @@ end;
 | `bridge/hwbridge.lpr` | 本地硬件桥：只绑 127.0.0.1，Origin 白名单，mock/cmd/dll 三种后端 |
 | `bridge/uhwbridge.pas` | 桥的设备层：配置读写、子进程调用、包装 DLL 的固定 ABI |
 | `demos/hardware/uHardwareMain.pas` | 本演示 |
-| `docs/NOTES.md` 坑 214 / 215 | 接入时踩过的坑（渲染层、事件委托；桥的编码与 CORS） |
+| `docs/NOTES.md` 坑 214–217 | 接入踩过的坑：渲染层与事件委托；桥的编码与 CORS；白屏与增量补丁；Chrome LNA 权限 |
