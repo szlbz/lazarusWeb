@@ -211,8 +211,10 @@ type
     procedure Route(var ARequest: TFPHTTPConnectionRequest; var AResponse: TFPHTTPConnectionResponse);
     procedure ServeIndex(const AExtVer, AForm, ATheme, ABase: string; var AResponse: TFPHTTPConnectionResponse);
     { Alpine.js 客户端外壳（?client=alpine）：与 Ext 版同协议，渲染层换 Alpine }
-    function BuildAlpineHtml(const AForm, ABase: string): string;
+    function BuildAlpineHtml(const AForm, ABase, ANonce: string): string;
     procedure ServeAlpineIndex(const AForm, ABase: string; var AResponse: TFPHTTPConnectionResponse);
+    { 严格白名单：?form= 必须是已注册窗体名（含登录窗体），否则回退默认 }
+    function IsRegisteredForm(const AName: string): Boolean;
     procedure ServeFile(const AFullPath: string; var AResponse: TFPHTTPConnectionResponse);
     procedure ServeExt(const APath: string; var AResponse: TFPHTTPConnectionResponse);
     procedure Reply(const AText, AMime: string; ACode: Integer; var AResponse: TFPHTTPConnectionResponse);
@@ -284,7 +286,7 @@ type
     function SessionCount: Integer;
     procedure SetVerbose(AValue: Boolean);
     function ExtRootFor(const AVer: string): string;
-    function BuildIndexHtml(const AExtVer, AForm, ATheme, ABase: string): string;
+    function BuildIndexHtml(const AExtVer, AForm, ATheme, ABase, ANonce: string): string;
     { WebSocket（/lw/ws）}
     procedure WSHandlesUpgrade(aRequest: TFPHTTPConnectionRequest;
       var aHandles: Boolean);
@@ -527,6 +529,98 @@ begin
       Exit;
   end;
   Result := True;
+end;
+
+{ ---------- 外壳响应安全：JS 字符串转义 / 参数白名单 / CSP ---------- }
+
+{ 把服务端字符串转成可直接嵌入内联 <script> 的 JS 单引号字符串字面量。
+  QuotedStr 只翻倍单引号，不处理反斜杠、双引号、控制字符，更关键的是
+  不处理 '<'：攻击串 %3C%2Fscript%3E 解码成 </script> 后会提前闭合脚本
+  标签注入新脚本。这里把 < > & / 都写成 JS 转义形式，使原始字节流里
+  不出现可闭合标签的序列；同时处理 U+2028/U+2029（JS 的行终止符）。 }
+function LWJsString(const S: string): string;
+const
+  BS = #92;
+  SQ = #39;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := SQ;
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    case c of
+      SQ:   Result := Result + BS + SQ;
+      '"':  Result := Result + BS + '"';
+      BS:   Result := Result + BS + BS;
+      '/':  Result := Result + BS + '/';
+      '<':  Result := Result + BS + 'u003C';
+      '>':  Result := Result + BS + 'u003E';
+      '&':  Result := Result + BS + 'u0026';
+      #8:   Result := Result + BS + 'b';
+      #9:   Result := Result + BS + 't';
+      #10:  Result := Result + BS + 'n';
+      #12:  Result := Result + BS + 'f';
+      #13:  Result := Result + BS + 'r';
+      #0..#7, #11, #14..#31, #127:
+            Result := Result + BS + 'u' + LowerCase(IntToHex(Ord(c), 4));
+    else
+      Result := Result + c;
+    end;
+  end;
+  { UTF-8 编码的 U+2028/U+2029：逐字节循环会原样保留，单独替换 }
+  Result := StringReplace(Result, #$E2#$80#$A8, BS + 'u2028', [rfReplaceAll]);
+  Result := StringReplace(Result, #$E2#$80#$A9, BS + 'u2029', [rfReplaceAll]);
+  Result := Result + SQ;
+end;
+
+{ 主题名等只进 HTML 属性/URL 的入口参数用的严格标识符白名单。
+  只允许 [A-Za-z0-9_]，长度 <= 64 —— 足以覆盖 classic/crisp 等主题名。 }
+function LWIsSafeToken(const S: string): Boolean;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := False;
+  if (S = '') or (Length(S) > 64) then Exit;
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if not (((c >= '0') and (c <= '9')) or ((c >= 'a') and (c <= 'z')) or
+            ((c >= 'A') and (c <= 'Z')) or (c = '_')) then Exit;
+  end;
+  Result := True;
+end;
+
+{ 每份外壳一个随机 nonce（32 位十六进制），与响应头里的 CSP 配对。
+  运行时已有 Randomize（lwcaptcha / lwhyper），GUID 另带系统熵。 }
+function LWCSPNonce: string;
+var
+  g: TGUID;
+begin
+  CreateGUID(g);
+  { GUIDToString 形如 {8-4-4-4-12}；去掉大括号与连字符，得到 32 位
+    纯十六进制，便于日志比对，也是 CSP nonce 的常见形态 }
+  Result := LowerCase(StringReplace(Copy(GUIDToString(g), 2, 36), '-', '', [rfReplaceAll]));
+end;
+
+{ CSP 策略。script-src 带 nonce 而非 'unsafe-inline'，所以注入的脚本
+  即使混进 HTML 也执行不了；'unsafe-eval' 是 Ext JS 模板编译与 Alpine
+  表达式求值所必需，去掉会破坏现有页面。style-src 同理需要
+  'unsafe-inline'（Ext JS 大量写内联 style）。connect-src 放行 ws/wss
+  供长轮询之外的 WebSocket 通道使用；frame-src 放行 blob: 供 PDF 预览。 }
+function LWCSPHeader(const ANonce: string): string;
+begin
+  Result := 'default-src ''self''; ' +
+    'script-src ''self'' ''nonce-' + ANonce + ''' ''unsafe-eval''; ' +
+    'style-src ''self'' ''unsafe-inline''; ' +
+    'img-src ''self'' data: blob:; ' +
+    'font-src ''self'' data:; ' +
+    'connect-src ''self'' ws: wss:; ' +
+    'frame-src ''self'' blob:; ' +
+    'object-src ''none''; ' +
+    'base-uri ''self''';
 end;
 
 { 在 ADir 下找 ext-* 目录，返回目录名（'ext-7.6.0' 这种，不含路径）。
@@ -1306,7 +1400,7 @@ begin
   ServeFile(full, AResponse);
 end;
 
-function TLWServer.BuildIndexHtml(const AExtVer, AForm, ATheme, ABase: string): string;
+function TLWServer.BuildIndexHtml(const AExtVer, AForm, ATheme, ABase, ANonce: string): string;
 var
   ver, th: string;
   hasChartCss, hasChartJs: Boolean;
@@ -1350,21 +1444,28 @@ begin
   end;
   Result := Result + LineEnding + '<script src="' + ABase + 'lw/lw-hw.js?v=' + LW_VERSION + '"></script>';
   Result := Result + LineEnding + '<script src="' + ABase + 'lw/lw.js?v=' + LW_VERSION + '"></script>';
-  Result := Result + LineEnding + '<script>window.__LW_LANG={"code":"' + LWLangGet +
-    '","t":' + LWLangJsonFor(LWLangGet, FCfg.Root) + '};</script>';
+  Result := Result + LineEnding + '<script nonce="' + ANonce +
+    '">window.__LW_LANG={"code":' + LWJsString(LWLangGet) +
+    ',"t":' + LWLangJsonFor(LWLangGet, FCfg.Root) + '};</script>';
   Result := Result + LineEnding + '</head><body>';
   Result := Result + LineEnding + '<div id="lw-busy"></div>';
   Result := Result + LineEnding + '<div id="lw-splash"><div class="lw-splash-box">' +
     LWLangText('正在连接 lazarusWeb 服务端…') + '</div></div>';
-  Result := Result + LineEnding + '<script>LW.start({form:' + QuotedStr(AForm) + ',ext:' + QuotedStr(ver) + '});</script>';
+  Result := Result + LineEnding + '<script nonce="' + ANonce +
+    '">LW.start({form:' + LWJsString(AForm) + ',ext:' + LWJsString(ver) + '});</script>';
   Result := Result + LWPWAScriptHtml(ABase);
   Result := Result + LineEnding + '</body></html>';
 end;
 
 procedure TLWServer.ServeIndex(const AExtVer, AForm, ATheme, ABase: string;
   var AResponse: TFPHTTPConnectionResponse);
+var
+  nonce: string;
 begin
-  Reply(BuildIndexHtml(AExtVer, AForm, ATheme, ABase), 'text/html; charset=utf-8', 200, AResponse);
+  nonce := LWCSPNonce;
+  Reply(BuildIndexHtml(AExtVer, AForm, ATheme, ABase, nonce),
+    'text/html; charset=utf-8', 200, AResponse);
+  AResponse.SetCustomHeader('Content-Security-Policy', LWCSPHeader(nonce));
 end;
 
 { ---------------- Alpine.js 客户端外壳（?client=alpine） ----------------
@@ -1372,7 +1473,7 @@ end;
     alpine.min.js（defer，本地文件，不走 CDN）+ lw-alpine.js/lw-alpine.css。
   外壳 UI（遮罩/对话框/toast/忙条）用 Alpine store + 指令声明在静态标记里，
   业务控件树由 lw-alpine.js 动态渲染。注意坑 22：分步拼接，别折叠成长链。 }
-function TLWServer.BuildAlpineHtml(const AForm, ABase: string): string;
+function TLWServer.BuildAlpineHtml(const AForm, ABase, ANonce: string): string;
 var
   s, lang, dict: string;
 begin
@@ -1389,7 +1490,8 @@ begin
   s := s + LineEnding + '<link rel="stylesheet" href="' + ABase + 'lw/lw.css?v=' + LW_VERSION + '">';
   s := s + LineEnding + '<link rel="stylesheet" href="' + ABase + 'lw/lw-alpine.css?v=' + LW_VERSION + '">';
   s := s + LineEnding + '<script src="' + ABase + 'lw/alpine.min.js" defer></script>';
-  s := s + LineEnding + '<script>window.__LW_LANG={"code":"' + lang + '","t":' + dict + '};</script>';
+  s := s + LineEnding + '<script nonce="' + ANonce +
+    '">window.__LW_LANG={"code":' + LWJsString(lang) + ',"t":' + dict + '};</script>';
   s := s + LineEnding + '<script src="' + ABase + 'lw/lw-hw.js?v=' + LW_VERSION + '"></script>';
   s := s + LineEnding + '<script src="' + ABase + 'lw/lw-alpine.js?v=' + LW_VERSION + '"></script>';
   s := s + LineEnding + '</head><body>';
@@ -1454,8 +1556,9 @@ begin
   s := s + LineEnding + '</div></div>';
   s := s + LineEnding + '</template>';
   s := s + LineEnding + '</div>';
-  s := s + LineEnding + '<script>LW.start({form:' + QuotedStr(AForm) +
-    ',lang:' + QuotedStr(lang) + '});</script>';
+  s := s + LineEnding + '<script nonce="' + ANonce +
+    '">LW.start({form:' + LWJsString(AForm) +
+    ',lang:' + LWJsString(lang) + '});</script>';
   s := s + LWPWAScriptHtml(ABase);
   s := s + LineEnding + '</body></html>';
   Result := s;
@@ -1463,8 +1566,36 @@ end;
 
 procedure TLWServer.ServeAlpineIndex(const AForm, ABase: string;
   var AResponse: TFPHTTPConnectionResponse);
+var
+  nonce: string;
 begin
-  Reply(BuildAlpineHtml(AForm, ABase), 'text/html; charset=utf-8', 200, AResponse);
+  nonce := LWCSPNonce;
+  Reply(BuildAlpineHtml(AForm, ABase, nonce), 'text/html; charset=utf-8', 200, AResponse);
+  AResponse.SetCustomHeader('Content-Security-Policy', LWCSPHeader(nonce));
+end;
+
+{ 严格白名单：?form= 必须是已注册窗体名（含登录窗体），否则返回 False。
+  用 lwapp 注入的 FLister（ListForms -> GOrder）取注册表，避免 lwhttp
+  反向 uses lwapp 形成循环依赖；登录窗体不在 GOrder 里，单独放行。 }
+function TLWServer.IsRegisteredForm(const AName: string): Boolean;
+var
+  names: TStringList;
+  i: Integer;
+begin
+  Result := False;
+  if AName = '' then Exit;
+  names := TStringList.Create;
+  try
+    if Assigned(FLister) then
+    begin
+      FLister(names);
+      for i := 0 to names.Count - 1 do
+        if SameText(names[i], AName) then Exit(True);
+    end;
+    Result := (FCfg.LoginForm <> '') and SameText(FCfg.LoginForm, AName);
+  finally
+    names.Free;
+  end;
 end;
 
 function TLWServer.QueryP(const ARequest: TFPHTTPConnectionRequest; const AName, ADef: string): string;
@@ -2343,7 +2474,7 @@ procedure TLWServer.Route(var ARequest: TFPHTTPConnectionRequest;
   var AResponse: TFPHTTPConnectionResponse);
 var
   p, method, lf, tname, tfull: string;
-  base, lp: string;
+  base, lp, formName, extVer, themeName: string;
   q: Integer;
 begin
   method := UpperCase(ARequest.Method);
@@ -2393,14 +2524,27 @@ begin
     if (Length(base) < 2) or (base[1] <> '/') or
        (base[Length(base)] <> '/') or (Pos('..', base) > 0) or
        (Pos('//', base) > 0) or (Pos('\', base) > 0) or
-       (Pos(':', base) > 0) or (Pos('%', base) > 0) then
+       (Pos(':', base) > 0) or (Pos('%', base) > 0) or
+       { base 会拼进 href/src 双引号属性，尖括号/引号/& 同样能越界 }
+       (Pos('<', base) > 0) or (Pos('>', base) > 0) or
+       (Pos('"', base) > 0) or (Pos('''', base) > 0) or
+       (Pos('&', base) > 0) then
       base := '/';
+    { 入口参数白名单：form 必须是已注册窗体名，ext/theme 走字符白名单。
+      非法值一律回退默认，绝不原样进入 HTML。 }
+    formName := QueryP(ARequest, 'form', FCfg.DefaultForm);
+    if not IsRegisteredForm(formName) then
+      formName := FCfg.DefaultForm;
+    extVer := QueryP(ARequest, 'ext', FCfg.DefaultExt);
+    if not LWIsSafeExtVer(extVer) then
+      extVer := FCfg.DefaultExt;
+    themeName := QueryP(ARequest, 'theme', FCfg.Theme);
+    if not LWIsSafeToken(themeName) then
+      themeName := FCfg.Theme;
     if SameText(QueryP(ARequest, 'client', FCfg.DefaultClient), 'alpine') then
-      ServeAlpineIndex(QueryP(ARequest, 'form', FCfg.DefaultForm), base, AResponse)
+      ServeAlpineIndex(formName, base, AResponse)
     else
-      ServeIndex(QueryP(ARequest, 'ext', FCfg.DefaultExt),
-        QueryP(ARequest, 'form', FCfg.DefaultForm),
-        QueryP(ARequest, 'theme', FCfg.Theme), base, AResponse);
+      ServeIndex(extVer, formName, themeName, base, AResponse);
     Exit;
   end;
 
