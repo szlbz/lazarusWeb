@@ -1,0 +1,204 @@
+object DateTimeForm: TDateTimeForm
+  Left = 0
+  Top = 0
+  Caption = 'lazarusWeb · 日期时间控件与 TTimer'
+  ClientHeight = 600
+  ClientWidth = 740
+  Color = clBtnFace
+  Font.Charset = GB2312_CHARSET
+  Font.Color = clWindowText
+  Font.Height = -12
+  Font.Name = 'Microsoft YaHei'
+  Font.Style = []
+  OnCreate = FormCreate
+  object lblTitle: TLabel
+    Left = 12
+    Top = 8
+    Width = 420
+    Height = 22
+    Caption = 'TDateEdit / TDateTimePicker / TTimer'
+    Font.Height = -17
+    Font.Style = [fsBold]
+    ParentFont = False
+  end
+  object gbDate: TGroupBox
+    Left = 12
+    Top = 40
+    Width = 716
+    Height = 226
+    Caption = '日期与时间控件（值以 ISO 串回传服务端）'
+    object lblDeCap: TLabel
+      Left = 16
+      Top = 34
+      Width = 150
+      Height = 17
+      Caption = 'TDateEdit 日期：'
+    end
+    object deDate: TDateEdit
+      Left = 180
+      Top = 28
+      Width = 200
+      Height = 30
+      DateOrder = doNone
+      ButtonWidth = 34
+      NumGlyphs = 1
+      MaxLength = 0
+      TabOrder = 0
+      OnChange = deDateChange
+    end
+    object lblDeVal: TLabel
+      Left = 400
+      Top = 34
+      Width = 280
+      Height = 17
+      Caption = '—'
+    end
+    object lblDtpDCap: TLabel
+      Left = 16
+      Top = 76
+      Width = 180
+      Height = 17
+      Caption = 'TDateTimePicker 日期：'
+    end
+    object dtpDate: TDateTimePicker
+      Left = 208
+      Top = 70
+      Width = 200
+      Height = 30
+      Kind = dtkDate
+      TabOrder = 1
+      OnChange = dtpDateChange
+    end
+    object lblDtpDVal: TLabel
+      Left = 428
+      Top = 76
+      Width = 260
+      Height = 17
+      Caption = '—'
+    end
+    object lblDtpTCap: TLabel
+      Left = 16
+      Top = 118
+      Width = 180
+      Height = 17
+      Caption = 'TDateTimePicker 时间：'
+    end
+    object dtpTime: TDateTimePicker
+      Left = 208
+      Top = 112
+      Width = 200
+      Height = 30
+      Kind = dtkTime
+      TabOrder = 2
+      OnChange = dtpTimeChange
+    end
+    object lblDtpTVal: TLabel
+      Left = 428
+      Top = 118
+      Width = 260
+      Height = 17
+      Caption = '—'
+    end
+    object lblDtpDtCap: TLabel
+      Left = 16
+      Top = 160
+      Width = 190
+      Height = 17
+      Caption = 'TDateTimePicker 日期时间：'
+    end
+    object dtpDateTime: TDateTimePicker
+      Left = 208
+      Top = 154
+      Width = 260
+      Height = 30
+      Kind = dtkDateTime
+      TabOrder = 3
+      OnChange = dtpDateTimeChange
+    end
+    object lblDtpDtVal: TLabel
+      Left = 488
+      Top = 160
+      Width = 260
+      Height = 17
+      Caption = '—'
+    end
+  end
+  object gbTimer: TGroupBox
+    Left = 12
+    Top = 280
+    Width = 716
+    Height = 152
+    Caption = 'TTimer（服务端每秒触发 OnTimer，自动推送到浏览器）'
+    object lblClockCap: TLabel
+      Left = 16
+      Top = 38
+      Width = 110
+      Height = 17
+      Caption = '服务端时钟：'
+    end
+    object lblClock: TLabel
+      Left = 132
+      Top = 38
+      Width = 240
+      Height = 17
+      Caption = '—'
+    end
+    object lblTicksCap: TLabel
+      Left = 16
+      Top = 78
+      Width = 110
+      Height = 17
+      Caption = '触发次数：'
+    end
+    object lblTicks: TLabel
+      Left = 132
+      Top = 78
+      Width = 120
+      Height = 17
+      Caption = '0'
+    end
+    object btnToggle: TButton
+      Left = 392
+      Top = 30
+      Width = 132
+      Height = 32
+      Caption = '暂停时钟'
+      TabOrder = 0
+      OnClick = btnToggleClick
+    end
+    object btnReset: TButton
+      Left = 540
+      Top = 30
+      Width = 132
+      Height = 32
+      Caption = '清零计数'
+      TabOrder = 1
+      OnClick = btnResetClick
+    end
+    object lblTimerNote: TLabel
+      Left = 16
+      Top = 116
+      Width = 670
+      Height = 17
+      Caption = 'OnTimer 在服务端持有会话锁执行；回调返回后自动推送最新组件树刷新页面。'
+    end
+    object tmClock: TTimer
+      OnTimer = tmClockTimer
+    end
+  end
+  object gbLog: TGroupBox
+    Left = 12
+    Top = 444
+    Width = 716
+    Height = 148
+    Caption = '事件日志'
+    object mmoLog: TMemo
+      Left = 16
+      Top = 26
+      Width = 684
+      Height = 108
+      ReadOnly = True
+      TabOrder = 0
+    end
+  end
+end
