@@ -675,13 +675,16 @@ begin
     Result := 'application/octet-stream';
 end;
 
-{ 出站指令字符串 -> 判断是不是模态推送。
+{ 出站指令 -> 是否需要在同一响应里附带最新组件树。
+  modal：模态窗体/对话框要按树画出来；
+  refresh：服务端 TTimer 触发完 OnTimer 后推来的刷新指令，浏览器拿树重同步。
   不能对字符串做 Pos('"type":"modal"') —— fpjson 输出的 AsJSON 带空格
   变成带空格的 "type" : "modal"，字面匹配会漏。 }
-function IsModalCmd(const ACmd: string): Boolean;
+function CmdCarriesTree(const ACmd: string): Boolean;
 var
   d: TJSONData;
   t: TJSONData;
+  s: string;
 begin
   Result := False;
   if ACmd = '' then Exit;
@@ -692,7 +695,10 @@ begin
       begin
         t := TJSONObject(d).Find('type');
         if t <> nil then
-          Result := SameText(t.AsString, 'modal');
+        begin
+          s := t.AsString;
+          Result := SameText(s, 'modal') or SameText(s, 'refresh');
+        end;
       end;
     finally
       d.Free;
@@ -2168,8 +2174,8 @@ begin
     else
     begin
       outJson := '{"cmd":' + cmd + ',"seq":' + IntToStr(seq) + '}';
-      { 模态窗体已经推送过去了，顺便把最新的树塞进指令里，少一次往返 }
-      if IsModalCmd(cmd) then
+      { 模态窗体 / 定时器刷新指令已经推送过去了，顺便把最新的树塞进响应里 }
+      if CmdCarriesTree(cmd) then
       begin
         j := s.BuildPayload;
         try

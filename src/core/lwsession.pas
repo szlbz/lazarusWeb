@@ -113,6 +113,13 @@ type
     FPatchOn: Boolean;
     FClientVer: Integer;
     FForceFull: Boolean;
+    { 后台线程（TTimer）拿着会话的临时持有凭据：LSessionAcquireByForm 找到并
+      加一，释放后清零。Destroy 等它清零后才释放窗体，避免定时器线程踩已释放
+      会话；FHoldThreads 记着是哪些线程持有，用于识别"在 OnTimer 里把会话
+      销毁"这种自己持有时不能等自己的情形 }
+    FHoldCount: Integer;
+    FHoldThreads: array of TThreadID;
+    function HasForm(AForm: TCustomForm): Boolean;
     procedure SetFormWebVisible(AForm: TCustomForm; AValue: Boolean);
     { BuildPayload 的实际实现；对外只暴露带执行锁的 BuildPayload }
     function BuildPayloadCore: TJSONObject;
@@ -230,7 +237,19 @@ type
     function Count: Integer;
   end;
 
+  { 后台线程（lwtimer 的 TTimer 触发线程）按窗体定位会话。
+    找到就加一次"临时持有"并返回会话；调用方用完必须 LWSessionReleaseHold。
+    持有期间该会话不会被销毁（Destroy 会等持有清零）。找不到返回 nil。 }
+  function LWAcquireSessionByForm(AForm: TCustomForm): TLWSession;
+  procedure LWSessionReleaseHold(ASession: TLWSession);
+
 implementation
+
+{ 全局会话表：后台线程（TTimer）按窗体定位会话用。GSessLock 保护表与
+  各会话的临时持有计数；锁序固定 GSessLock -> 会话 FLock，反向不取 }
+var
+  GSessList: TList = nil;
+  GSessLock: TCriticalSection = nil;
 
 { 临时剖析（LW_DIFF_PROF=1）：单独量 diff 这一步花多少微秒。
   计时统一走 lwbase.LWNowUS —— 本单元不再自己声明 kernel32 入口，
@@ -349,12 +368,48 @@ begin
       TLWForm(AMainForm).WebVisible := True;
     AddForm(AMainForm);
   end;
+  { 登记到全局会话表：后台定时器线程按窗体找会话要用（见 LWAcquireSessionByForm） }
+  GSessLock.Enter;
+  try
+    GSessList.Add(Self);
+  finally
+    GSessLock.Leave;
+  end;
 end;
 
 destructor TLWSession.Destroy;
 var
-  i: Integer;
+  i, j: Integer;
+  selfHold: Boolean;
 begin
+  { 先从全局会话表摘掉：之后后台线程再按窗体也找不到本会话 }
+  if GSessLock <> nil then
+  begin
+    GSessLock.Enter;
+    try
+      if GSessList <> nil then
+        GSessList.Remove(Self);
+    finally
+      GSessLock.Leave;
+    end;
+    { 等已经拿到临时持有的后台线程（TTimer 回调中）释放 —— 否则下面释放窗体
+      会与它并发。若当前线程自己就是持有者（OnTimer 里销毁了会话），等自己
+      会死锁，直接继续（同线程重入，销毁语义由业务自负）。 }
+    repeat
+      GSessLock.Enter;
+      try
+        selfHold := False;
+        for i := 0 to FHoldCount - 1 do
+          if FHoldThreads[i] = GetCurrentThreadId then
+            selfHold := True;
+        if selfHold or (FHoldCount = 0) then
+          Break;
+      finally
+        GSessLock.Leave;
+      end;
+      Sleep(2);
+    until False;
+  end;
   { 释放窗体同样动 LCL 的全局字形/位图缓存，与"建窗体"互为竞态 ——
     必须套同一个进程级闸门（否则关会话的线程能把正在首开的另一个会话搞崩） }
   LWLCLEnter;
@@ -393,6 +448,69 @@ begin
       FForms.Add(F);
   finally
     FLock.Leave;
+  end;
+end;
+
+{ 该窗体是否在本会话的窗体清单里（后台线程按窗体找会话/持有计数用） }
+function TLWSession.HasForm(AForm: TCustomForm): Boolean;
+begin
+  Result := False;
+  if (AForm = nil) or (FForms = nil) then Exit;
+  FLock.Enter;
+  try
+    Result := FForms.IndexOf(AForm) >= 0;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ 后台线程用：按窗体找到所属会话并登记一次临时持有。
+  持有期间会话不会销毁，调用方用完必须 LWSessionReleaseHold }
+function LWAcquireSessionByForm(AForm: TCustomForm): TLWSession;
+var
+  i: Integer;
+  s: TLWSession;
+begin
+  Result := nil;
+  if (AForm = nil) or (GSessLock = nil) then Exit;
+  GSessLock.Enter;
+  try
+    for i := 0 to GSessList.Count - 1 do
+    begin
+      s := TLWSession(GSessList[i]);
+      if s.HasForm(AForm) then
+      begin
+        Inc(s.FHoldCount);
+        SetLength(s.FHoldThreads, s.FHoldCount);
+        s.FHoldThreads[s.FHoldCount - 1] := GetCurrentThreadId;
+        Exit(s);
+      end;
+    end;
+  finally
+    GSessLock.Leave;
+  end;
+end;
+
+procedure LWSessionReleaseHold(ASession: TLWSession);
+var
+  i, j: Integer;
+  tid: TThreadID;
+begin
+  if ASession = nil then Exit;
+  tid := GetCurrentThreadId;
+  GSessLock.Enter;
+  try
+    for i := 0 to ASession.FHoldCount - 1 do
+      if ASession.FHoldThreads[i] = tid then
+      begin
+        for j := i to ASession.FHoldCount - 2 do
+          ASession.FHoldThreads[j] := ASession.FHoldThreads[j + 1];
+        Dec(ASession.FHoldCount);
+        SetLength(ASession.FHoldThreads, ASession.FHoldCount);
+        Break;
+      end;
+  finally
+    GSessLock.Leave;
   end;
 end;
 
@@ -1397,5 +1515,14 @@ begin
     FLock.Leave;
   end;
 end;
+
+initialization
+  GSessLock := TCriticalSection.Create;
+  GSessList := TList.Create;
+
+finalization
+  FreeAndNil(GSessList);
+  GSessLock.Free;
+  GSessLock := nil;
 
 end.

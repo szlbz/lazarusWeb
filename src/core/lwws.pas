@@ -47,7 +47,7 @@ implementation
 
 uses
   Classes, SysUtils, Math, Types, Graphics, LCLType, InterfaceBase, Forms,
-  noguiint, Menus, WSMenus, WSLCLClasses;
+  noguiint, Menus, WSMenus, WSLCLClasses, lwtimer;
 
 const
   LW_MONITOR_HANDLE = HMONITOR(1);
@@ -87,6 +87,9 @@ type
     function DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor; override;
     procedure DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt; AColor: TColor); override;
     procedure DCRedraw(CanvasHandle: HDC); override;
+    { 定时器：转给 lwtimer 的线程实现，标准 TTimer 在 nogui 下可用 }
+    function CreateTimer(Interval: integer; TimerProc: TWSTimerProc): TLCLHandle; override;
+    function DestroyTimer(TimerHandle: TLCLHandle): boolean; override;
   end;
 
 var
@@ -268,6 +271,16 @@ end;
 
 procedure TLWWidgetSet.DCRedraw(CanvasHandle: HDC);
 begin
+end;
+
+function TLWWidgetSet.CreateTimer(Interval: integer; TimerProc: TWSTimerProc): TLCLHandle;
+begin
+  Result := LWCreateTimer(Interval, TimerProc);
+end;
+
+function TLWWidgetSet.DestroyTimer(TimerHandle: TLCLHandle): boolean;
+begin
+  Result := LWDestroyTimer(TimerHandle);
 end;
 
 procedure LWSetVirtualScreen(AWidth, AHeight: Integer);

@@ -83,7 +83,8 @@ var
 implementation
 
 uses
-  fpjson, lwws, lwdlg, lwdbnav, lwpanel, lwrlog, lwconfig, lwform, lwroute;
+  fpjson, lwws, lwdlg, lwdbnav, lwpanel, lwrlog, lwconfig, lwform, lwroute,
+  lwtimer;
 
 type
   { 坑 107：无头 widgetset 上的"异常对话框"是颗雷。
