@@ -4814,6 +4814,9 @@ var LW = (function () {
             if (tree) applyPayload(tree);
         } else if (cmd.type === 'show') {
             if (tree) applyPayload(tree);
+        } else if (cmd.type === 'refresh') {
+            /* 服务端 TTimer 回调后推来的刷新：树随指令一起到，重同步控件状态 */
+            if (tree) applyPayload(tree);
         } else if (cmd.type === 'closeform') {
             if (S.forms[cmd.id]) closeFormWin(cmd.id);
         } else if (cmd.type === 'js') {

@@ -3376,6 +3376,9 @@ var LW = (function () {
         } else if (cmd.type === 'show') {
             /* 业务代码 Form.Show：服务端已把窗体加进清单，这里整体协调一次 */
             if (tree) applyPayload(tree);
+        } else if (cmd.type === 'refresh') {
+            /* 服务端 TTimer 回调后推来的刷新：树随指令一起到，重同步控件状态 */
+            if (tree) applyPayload(tree);
         } else if (cmd.type === 'closeform') {
             var w = S.forms[cmd.id];
             if (w) {
