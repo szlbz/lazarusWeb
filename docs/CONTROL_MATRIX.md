@@ -6,6 +6,8 @@
 > 时效提示：本表是 2026-11-09 快照，晚于该日期的能力变化（坑 95 TStringGrid 就地编辑、
 > 坑 96 TDrawGrid 表头行高、坑 97 五类控件回写）未反映在下表状态列里；能力现状以
 > `docs/lazarusWeb控件属性映射表.md` 与 `docs/NOTES.md` 为准。
+> 2026-12-17 增补：`TDateEdit` / `TDateTimePicker` / `TTimer` 与 lazarusWeb 扩展控件
+> `TLWHardware` 的状态已按现状标注在对应行（转换器报告直接读取本表）。
 
 ## 汇总
 
@@ -91,9 +93,21 @@
 | `TEditButton` | unknown | placeholder |  |
 | `TFileNameEdit` | unknown | placeholder |  |
 | `TDirectoryEdit` | unknown | placeholder |  |
-| `TDateEdit` | — | render-failed | EConvertError: 29584650.50 is not a valid date/time value. |
+| `TDateEdit` | dateedit | ok | 已支持：lwwriter 出 kind=dateedit（text + iso），浏览器渲染日期输入，lwdispatch 回写 Date |
 | `TTimeEdit` | timeedit | ok | 已支持：lw.js `case 'timeedit'`（`src/client/lw.js:964`，Ext timefield，H:i:s） |
 | `TCalcEdit` | unknown | placeholder |  |
+
+## DateTimeCtrls（第三方控件）
+
+| 控件 | kind | 状态 | 说明 |
+|---|---|---|---|
+| `TDateTimePicker` | datetimeedit | ok | 已支持：`lwdatetime` 登记（`dtkind`=date/time/datetime + iso 下发、ISO 串回写）；工程需带 DateTimeCtrls 依赖并 uses `lwdatetime`（转换器命中自动补） |
+
+## lazarusWeb 扩展控件
+
+| 控件 | kind | 状态 | 说明 |
+|---|---|---|---|
+| `TLWHardware` | hardware | ok | 已支持：`lwhardware` 登记 kind=hardware 与回写，浏览器端 `lw-hw.js` 负责设备交互；工程需 uses `lwhardware`（转换器命中自动补） |
 
 ## ExtCtrls
 
@@ -178,7 +192,7 @@
 | `TFindDialog` | Dialogs | 可用 |  |
 | `TReplaceDialog` | Dialogs | 可用 |  |
 | `TOpenPictureDialog` | ExtDlgs | 可用 |  |
-| `TTimer` | ExtCtrls | nogui 不可用 | nogui widgetset 无 CreateTimer，启用即 EOutOfResources；用 FCL TFPTimer（必须 UseTimerThread=True） |
+| `TTimer` | ExtCtrls | 可用 | 已支持：`lwtimer` 经 `lwws` 的 `TLWWidgetSet.CreateTimer/DestroyTimer` 在 nogui 下实现，标准 `TTimer` 可直接启用；回调在会话执行锁内触发并推 refresh（转换器命中自动补 uses `lwtimer`） |
 | `TImageList` | ExtCtrls | 可用 |  |
 | `TTrayIcon` | ExtCtrls | 可用 |  |
 | `TActionList` | ActnList | 可用 |  |
