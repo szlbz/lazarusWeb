@@ -46,6 +46,7 @@ type
     Skipped: TStringList;         { 未转换的 class(Txxx)（非 TForm 基类） }
     Matrix: TStringList;          { 类名 -> ok/placeholder/...（来自 CONTROL_MATRIX.md） }
     Pkgs: TStringList;            { 原 .lpi 的 RequiredPackages（按原顺序保留） }
+    ExtraUnits: TStringList;      { .lfm 命中控件需要补进 .lpr uses 的单元：单元名=控件类 }
     NeedDateTimeCtrls: Boolean;   { .lfm 里有 TDateTimePicker（DateTimeCtrls 包） }
     constructor Create;
     destructor Destroy; override;
@@ -463,11 +464,11 @@ begin
       ACounts.AddObject(ANode.Cls, TObject(PtrInt(1)))
     else
       ACounts.Objects[n] := TObject(PtrInt(PtrInt(ACounts.Objects[n]) + 1));
-    if AMatrix.IndexOf(ANode.Cls) >= 0 then
+    if AMatrix.IndexOfName(ANode.Cls) >= 0 then
       lvl := AMatrix.Values[ANode.Cls]
     else
       lvl := '';
-    if (lvl <> 'ok') and (AUnknown.IndexOf(ANode.Cls) < 0) then
+    if (lvl <> 'ok') and (lvl <> '可用') and (AUnknown.IndexOf(ANode.Cls) < 0) then
       AUnknown.Add(ANode.Cls);
   end;
   for i := 0 to ANode.Children.Count - 1 do
@@ -505,6 +506,47 @@ begin
     end;
   finally
     sl.Free;
+  end;
+end;
+
+{ 控件类 -> 运行期登记单元（src/core）。这些控件各自的单元在 initialization
+  里登记 kind / 回写（lwdatetime / lwhardware …），或提供 nogui 适配（lwtimer
+  由 lwws 的 TLWWidgetSet 转调）；转换后的 .lpr 只补 lwapp 不够，.lfm 命中就补。
+  TTimer 是标准 LCL 非可视组件，lwtimer 由 lwapp -> lwws 已带入，这里显式补上
+  保证转换产物里的标准 TTimer 在 nogui 下可用。 }
+function ControlUnitFor(const ACls: string): string;
+begin
+  Result := '';
+  if SameText(ACls, 'TDateTimePicker') then Result := 'lwdatetime'
+  else if SameText(ACls, 'TTimer') then Result := 'lwtimer'
+  else if SameText(ACls, 'TLWHardware') then Result := 'lwhardware'
+  else if SameText(ACls, 'TLWFileUpload') then Result := 'lwfileupload'
+  else if SameText(ACls, 'TLWCamera') then Result := 'lwcamera'
+  else if SameText(ACls, 'TLWCaptcha') then Result := 'lwcaptcha'
+  else if SameText(ACls, 'TLWChart') then Result := 'lwchart'
+  else if SameText(ACls, 'TLWGauge') or SameText(ACls, 'TLWColorPicker') then
+    Result := 'lwui'
+  else if SameText(ACls, 'TLWDBGrid') then Result := 'lwdbgrid'
+  else if SameText(ACls, 'TLWDBNavigator') then Result := 'lwdbnav'
+  else if SameText(ACls, 'TLWDBTreeView') then Result := 'lwdbtree'
+  else if SameText(ACls, 'TLWDBVirtualTreeView') then Result := 'lwdbvst'
+  else if SameText(ACls, 'TLWHTMLFrame') or SameText(ACls, 'TLWPDFFrame') then
+    Result := 'lwweb'
+  else if SameText(ACls, 'TLWSideMenu') then Result := 'lwsidemenu'
+  else if SameText(ACls, 'TLWReport') then Result := 'lwreport';
+end;
+
+procedure CollectControlUnits(ACtx: TConv; ACounts: TStringList);
+var
+  i: Integer;
+  cls, un: string;
+begin
+  for i := 0 to ACounts.Count - 1 do
+  begin
+    cls := ACounts[i];
+    un := ControlUnitFor(cls);
+    if (un <> '') and (ACtx.ExtraUnits.IndexOfName(un) < 0) then
+      ACtx.ExtraUnits.Values[un] := cls;
   end;
 end;
 
@@ -1144,7 +1186,7 @@ begin
       for j := 0 to r.Counts.Count - 1 do
       begin
         cls := r.Counts[j];
-        if ACtx.Matrix.IndexOf(cls) >= 0 then
+        if ACtx.Matrix.IndexOfName(cls) >= 0 then
           lvl := StatusText(ACtx.Matrix.Values[cls])
         else
           lvl := '未收录';
@@ -1203,7 +1245,7 @@ var
   reports: TList;
   r: TFormReport;
   txt: RawByteString;
-  classes, added, lfmDst, lt: string;
+  classes, added, lfmDst, lt, un: string;
   added2, added3: Boolean;
 begin
   Result := False;
@@ -1250,6 +1292,7 @@ begin
           r.Counts := TStringList.Create;
           r.Unknown := TStringList.Create;
           CollectCounts(root, r.Counts, r.Unknown, True, ACtx.Matrix);
+          CollectControlUnits(ACtx, r.Counts);
           reports.Add(r);
           { DateTimeCtrls 包的 TDateTimePicker：nogui 下能创建、能序列化
             （由 lwdatetime 登记 kind 与回写），但生成工程必须带上
@@ -1337,14 +1380,22 @@ begin
     txt := EnsureUsesUnit(txt, 'lwapp', added2);
     if added2 then
       ACtx.Changed.Add(lprRel + ': uses + lwapp');
-    { .lfm 里有 TDateTimePicker 时把 lwdatetime 带进来：它登记
-      TDateTimePicker 的 kind 与回写（核心包不依赖 DateTimeCtrls，
-      所以只能由用到它的工程自己 uses） }
-    if ACtx.NeedDateTimeCtrls then
+    { .lfm 命中需要登记单元的控件（TDateTimePicker -> lwdatetime / TTimer ->
+      lwtimer / TLWHardware -> lwhardware …）时补进 .lpr uses：它们的
+      initialization 负责登记 kind 与回写（核心包不依赖第三方包，只能由用到
+      它们的工程自己 uses）；lwdatetime 同时决定 .lpi 的 DateTimeCtrls 依赖 }
+    for i := 0 to ACtx.ExtraUnits.Count - 1 do
     begin
-      txt := EnsureUsesUnit(txt, 'lwdatetime', added3);
+      un := ACtx.ExtraUnits.Names[i];
+      txt := EnsureUsesUnit(txt, un, added3);
       if added3 then
-        ACtx.Changed.Add(lprRel + ': uses + lwdatetime（DateTimeCtrls 支持）');
+      begin
+        if SameText(un, 'lwdatetime') then
+          ACtx.Changed.Add(lprRel + ': uses + lwdatetime（DateTimeCtrls 支持）')
+        else
+          ACtx.Changed.Add(lprRel + ': uses + ' + un + '（' +
+            ACtx.ExtraUnits.ValueFromIndex[i] + ' 支持）');
+      end;
     end;
     SaveRaw(dst, txt);
 
@@ -1490,6 +1541,8 @@ begin
   Matrix := TStringList.Create;
   Pkgs := TStringList.Create;
   Pkgs.CaseSensitive := False;
+  ExtraUnits := TStringList.Create;
+  ExtraUnits.CaseSensitive := False;
   NeedDateTimeCtrls := False;
 end;
 
@@ -1507,6 +1560,7 @@ begin
   Skipped.Free;
   Matrix.Free;
   Pkgs.Free;
+  ExtraUnits.Free;
   inherited Destroy;
 end;
 
