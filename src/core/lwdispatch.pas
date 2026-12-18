@@ -21,7 +21,7 @@ interface
 uses
   Classes, SysUtils, TypInfo, Forms, Controls, StdCtrls, ComCtrls, Grids,
   ExtCtrls, MaskEdit, Spin, Buttons, Graphics, DB, DBCtrls, DBGrids,
-  InterfaceBase, fpjson, lwbase, lwsession, lwdbnav, lwdbgrid, lwlogin,
+  InterfaceBase, fpjson, lwbase, lwsession, lwdbnav, lwdbgrid, lwlogin, lwform,
   CheckLst, ValEdit, EditBtn, lwui
   {$IFDEF LW_VIRTUALTREEVIEW}
   , lwvirtualtree, laz.virtualtrees
@@ -827,6 +827,21 @@ begin
   end;
 end;
 
+{ 审计：事件名 × 控件类型 组合白名单。IsLWClickEvent 只按名字放行，但其中
+  有几个事件是"类型化签名"，只能落在对应控件类上（在别的控件上要么没有
+  这个属性、要么是别的签名，按 TNotifyEvent 调会栈错乱）。 }
+function LWEventAllowedFor(C: TComponent; const AEv: string): Boolean;
+begin
+  Result := IsLWClickEvent(AEv);
+  if not Result then Exit;
+  if (AEv = 'OnTitleClick') or (AEv = 'OnCellClick') then
+    Result := C is TDBGrid
+  else if AEv = 'OnItemClick' then
+    Result := C is TCheckGroup
+  else if AEv = 'OnValidate' then
+    Result := C is TValueListEditor;
+end;
+
 function LWInvokeEvent(C: TComponent; const AEv: string; ARow, ACol: Integer): Boolean;
 var
   PP: PPropInfo;
@@ -838,7 +853,7 @@ begin
 
   if (C = nil) or (AEv = '') then Exit;
 
-  if not IsLWClickEvent(AEv) then Exit;
+  if not LWEventAllowedFor(C, AEv) then Exit;
 
   { TDBGrid 的 OnTitleClick / OnCellClick 签名是 (Column: TColumn)，
     不是 TNotifyEvent，必须按真实类型调用 }
@@ -888,6 +903,10 @@ begin
 
   PP := GetPropInfo(C, AEv);
   if (PP = nil) or (PP^.PropType^.Kind <> tkMethod) then Exit;
+  { 兜底：通用路径只调单参 (Sender) 事件。即使名字在白名单里，也不允许
+    把多参事件（某控件上同名的 OnValidate/OnItemClick 之类）按 TNotifyEvent
+    调用 —— 参数寄存器对不上会破坏栈 }
+  if GetTypeData(PP^.PropType)^.ParamCount <> 1 then Exit;
   M := GetMethodProp(C, PP);
   if not Assigned(M.Code) then Exit;
   TNotifyEvent(M)(C);
@@ -914,20 +933,38 @@ end;
   编辑框（比如登录窗体的用户名/密码）在服务端永远是构建时的初始
   Text —— 点"登录"时校验的是旧值，输错密码也能过。
   这里在派发事件前先把快照写回，保证 OnClick 里读到的是用户刚输的内容。
-  事件目标控件（ASkipId）跳过：它自己的值由 LWApplyValue 按 val 处理 }
-procedure LWApplyFieldSnapshot(S: TLWSession; AVals: TJSONObject; ASkipId: Integer);
+  事件目标控件（ASkipId）跳过：它自己的值由 LWApplyValue 按 val 处理。
+
+  安全准入（审计 3.2）：快照来自浏览器，键是可任意伪造的控件 id。
+  必须限制写回范围，否则未认证会话可以借登录窗体的合法事件，在 vals
+  里塞入别的窗体控件的 id 间接写值；已认证会话也能写隐藏窗体的控件。
+  规则：每个待写回控件都必须与事件目标控件同属一个窗体，且该窗体
+  处于 WebVisible（浏览器当前可见）。 }
+procedure LWApplyFieldSnapshot(S: TLWSession; AVals: TJSONObject; ATarget: TComponent);
 var
   i, cid: Integer;
-  c: TComponent;
+  c, targetForm, cf: TComponent;
   tmp: TJSONObject;
 begin
-  if AVals = nil then Exit;
+  if (AVals = nil) or (ATarget = nil) then Exit;
+  { 事件目标所在窗体 }
+  targetForm := ATarget;
+  while (targetForm <> nil) and not (targetForm is TCustomForm) do
+    targetForm := targetForm.Owner;
+  if targetForm = nil then Exit;
+  { 隐藏窗体不接受快照写回 }
+  if (targetForm is TLWForm) and (not TLWForm(targetForm).WebVisible) then Exit;
   for i := 0 to AVals.Count - 1 do
   begin
     cid := StrToIntDef(AVals.Names[i], 0);
-    if (cid = 0) or (cid = ASkipId) then Continue;
+    if (cid = 0) or (cid = S.IdOf(ATarget)) then Continue;
     c := S.CompById(cid);
     if (c = nil) or (not LWIsSnapField(c)) then Continue;
+    { 必须同窗体：沿 Owner 找到控件所属窗体，与事件目标窗体一致才写 }
+    cf := c;
+    while (cf <> nil) and not (cf is TCustomForm) do
+      cf := cf.Owner;
+    if cf <> targetForm then Continue;
     tmp := TJSONObject.Create;
     try
       tmp.Add('val', AVals.Items[i].AsString);
@@ -1027,6 +1064,13 @@ begin
     没带（老缓存 / Ext 渲染层）就一律发全量 —— 这样开着 --patch=1 也不会
     把老前端打死。判定放进会话，两条事件路径（HTTP / WS）自动都生效 }
   S.BeginEventPatch(JGetInt(AReq, 'tver', -1), not JGetBool(AReq, 'patch', False));
+  { 审计：事件幂等。客户端每事件带 eseq（页面实例内单调递增；WS→HTTP 重试
+    沿用同一序号），key 用每次页面加载新生成的 pg（刷新不换 tab 但换 pg，
+    旧序号不会挡住新页的事件）。重复/过期事件不再执行一次业务逻辑，直接
+    回当前状态树，否则重试会造成计数重复、对话框弹两遍、按钮动作执行两次。 }
+  if not S.EventAccept(JGetStr(AReq, 'pg', JGetStr(AReq, 'tab')),
+    JGetInt(AReq, 'eseq', 0)) then
+    Exit(S.BuildEventPayload);
   c := S.CompById(id);
   if c = nil then
   begin
@@ -1051,8 +1095,10 @@ begin
 
   LWCurrentSession := S;
   try
-    { 先把同一窗体里其他输入控件的最新值写回（见 LWApplyFieldSnapshot） }
-    LWApplyFieldSnapshot(S, JGetObj(AReq, 'vals'), id);
+    { 先把同一窗体里其他输入控件的最新值写回（见 LWApplyFieldSnapshot）。
+      传控件本身而非 id：准入校验需要据此确认快照控件与目标同窗体，
+      且目标窗体处于 WebVisible（审计 3.2）。 }
+    LWApplyFieldSnapshot(S, JGetObj(AReq, 'vals'), c);
     LWApplyValue(c, AReq);
     LWApplyGridPos(c, AReq);
     { 分页/过滤是框架级事件（不是业务事件签名），直接改写运行时状态，

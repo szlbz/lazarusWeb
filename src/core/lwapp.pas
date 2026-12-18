@@ -437,6 +437,7 @@ var
   procedure ApplyConfigFile;
   var
     k: Integer;
+    k64: Int64;
   begin
     if ini.Path = '' then Exit;
     { 只记住路径：这一行要等语言定下来再打（--lang=en 时也得是英文）}
@@ -535,6 +536,37 @@ var
     begin
       val := LowerCase(Trim(ini.Str(['complexpassword'], '0')));
       GCfg.ComplexPassword := (val = '1') or (val = 'true') or (val = 'yes');
+    end;
+    { 缺省 admin/admin 后门开关（安全审计 3.1a）：0/false/no 关闭。
+      默认 True（见 InitConfig），老工程不受影响；生产设 0 去掉后门。 }
+    if ini.Has(['allowdemologin', 'allowdemodefaultlogin']) then
+    begin
+      val := LowerCase(Trim(ini.Str(['allowdemologin', 'allowdemodefaultlogin'], '1')));
+      GCfg.AllowDemoDefaultLogin := not ((val = '0') or (val = 'false') or (val = 'no'));
+    end;
+    { 请求体上限（审计 3.10）：字节数，0 = 不限；非法值回默认并告警 }
+    if ini.Has(['maxbody']) then
+    begin
+      k64 := StrToInt64Def(Trim(ini.Str(['maxbody'], '16777216')), GCfg.MaxBody);
+      if k64 < 0 then
+      begin
+        LWLogFmt('警告: 配置文件 maxbody=%d 非法（>=0），用默认 %d',
+          [k64, GCfg.MaxBody]);
+        k64 := GCfg.MaxBody;
+      end;
+      GCfg.MaxBody := k64;
+    end;
+    { 并发上限（审计 M6）：整数，<=0 不限；非法值回默认并告警 }
+    if ini.Has(['maxconn']) then
+    begin
+      k := StrToIntDef(Trim(ini.Str(['maxconn'], '512')), GCfg.MaxConn);
+      if k < 0 then
+      begin
+        LWLogFmt('警告: 配置文件 maxconn=%d 非法（>=0），用默认 %d',
+          [k, GCfg.MaxConn]);
+        k := GCfg.MaxConn;
+      end;
+      GCfg.MaxConn := k;
     end;
 
     { TLS（纯 FPC）：ssl=1 开 HTTPS；没给证书就自动生成自签证书 }
@@ -691,6 +723,13 @@ begin
   GCfg.LoginLockMin := 15;
   { 复杂密码默认关闭：不配置时现有简单口令账号照常登录 }
   GCfg.ComplexPassword := False;
+  { 缺省 admin/admin 后门：默认放行以保持老工程/演示兼容；
+    生产环境在 ini 里设 allowdemologin=0 即可彻底关闭（安全审计 3.1a）。 }
+  GCfg.AllowDemoDefaultLogin := True;
+  { 请求体上限默认 16MB（审计 3.10），0 = 不限 }
+  GCfg.MaxBody := 16 * 1024 * 1024;
+  { 进程级并发上限（审计 M6）：默认 512，够高不影响正常使用；<=0 不限 }
+  GCfg.MaxConn := 512;
   GCfg.AjaxCORS := False;
   GCfg.TrustProxy := False;
   { 服务模式强制无面板：accept 留在调用线程（worker 线程），
@@ -754,6 +793,10 @@ begin
       val := val { 已在预扫描处理，此处仅占位以吞掉该参数 }
     else if ValueOf('--port=', val) then
       GCfg.Port := StrToIntDef(val, GCfg.Port)
+    else if ValueOf('--maxconn=', val) then
+      GCfg.MaxConn := StrToIntDef(val, GCfg.MaxConn)
+    else if ValueOf('--maxbody=', val) then
+      GCfg.MaxBody := StrToInt64Def(val, GCfg.MaxBody)
     else if ValueOf('--root=', val) then
       GCfg.Root := val
     else if ValueOf('--form=', val) then

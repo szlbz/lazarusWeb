@@ -22,7 +22,8 @@ unit lwupload;
 interface
 
 uses
-  Classes, SysUtils, httpdefs, fpjson, LCLType, lwbase, lwsession, lwfileupload;
+  Classes, SysUtils, httpdefs, fpjson, LCLType, lwbase, lwsession, lwfileupload
+  {$IFDEF MSWINDOWS}, Windows {$ELSE}, BaseUnix {$ENDIF};
 
 { 会话上传目录（不存在则创建） }
 function LWUploadDirFor(const ASid: string; const ASub: string = ''): string;
@@ -77,20 +78,48 @@ begin
   Result := IncludeTrailingPathDelimiter(d);
 end;
 
+{ 低危：原子占位创建——CREATE_NEW / O_EXCL 保证同名并发上传时只有一个成功，
+  消除 FileExists 检查与创建之间的 TOCTOU 竞态。成功返回 True 且文件已建（空）。 }
+function LWCreateNewFile(const APath: string): Boolean;
+{$IFDEF MSWINDOWS}
+var
+  h: THandle;
+begin
+  h := CreateFile(PChar(APath), GENERIC_WRITE, 0, nil, CREATE_NEW,
+    FILE_ATTRIBUTE_NORMAL, 0);
+  if h = INVALID_HANDLE_VALUE then Exit(False);
+  CloseHandle(h);
+  Result := True;
+end;
+{$ELSE}
+var
+  fd: cInt;
+begin
+  fd := fpOpen(APath, O_WRONLY or O_CREAT or O_EXCL, &644);
+  if fd < 0 then Exit(False);
+  fpClose(fd);
+  Result := True;
+end;
+{$ENDIF}
+
 function UniqueTarget(const ADir, AName: string): string;
 var
-  base, ext: string;
+  base, ext, cand: string;
   n: Integer;
 begin
-  Result := ADir + AName;
-  if not FileExists(Result) then Exit;
   base := ChangeFileExt(AName, '');
   ext := ExtractFileExt(AName);
-  n := 1;
+  n := 0;
   repeat
-    Result := ADir + base + '_' + IntToStr(n) + ext;
+    if n = 0 then
+      cand := ADir + AName
+    else
+      cand := ADir + base + '_' + IntToStr(n) + ext;
+    if LWCreateNewFile(cand) then
+      Exit(cand);
     Inc(n);
-  until (not FileExists(Result)) or (n > 9999);
+  until n > 9999;
+  Result := '';
 end;
 
 function LWProcessUpload(S: TLWSession; AReq: TRequest; ACompId: Integer;

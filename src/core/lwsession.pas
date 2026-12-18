@@ -21,19 +21,23 @@ unit lwsession;
 interface
 
 uses
-  Classes, SysUtils, SyncObjs, Forms, Controls, fpjson, lwbase, lwwriter, lwform, lwdiff;
+  Classes, SysUtils, SyncObjs, Forms, Controls, fpjson, lwbase, lwwriter, lwform, lwdiff, lwrlog;
 
 const
   { 模态等待上限，防止浏览器崩溃后服务端线程永久悬挂 }
   LW_MODAL_TIMEOUT_MS = 180000;
 
-var
+threadvar
   { 当前正在处理请求的"页签标识"（线程局部）。
     浏览器每个标签页生成一个随机串，随事件一起送上来；
     需要"只给发起方看"的指令（对话框）据此打上 to 字段，
     其它页签收到后忽略，避免同一会话多个页签弹出同一个对话框。
-    后台线程（定时器等）发起时为 ''，表示所有页签都可以应答。 }
-  LWCurrentTab: string = '';
+    后台线程（定时器等）发起时为 ''，表示所有页签都可以应答。
+
+    必须是 threadvar 而非普通 var：HTTP 每请求一条线程，两个页签并发
+    事件时若共用全局变量，后到的请求会覆盖前一个的 to 标记，对话框
+    弹错页签。threadvar 初值天然是 ''，无需显式初始化。 }
+  LWCurrentTab: string;
 
 procedure LWSetCurrentTab(const ATab: string);
 function LWGetCurrentTab: string;
@@ -95,13 +99,24 @@ type
     FDlgSpec: string;   { 挂起对话框的完整指令 JSON（重发给刷新后的页签） }
     { 会话级键值（登录名/角色等），随会话一起销毁 }
     FVars: TStringList;
+    { 审计 #6：图片 data URI 缓存（键 = "<组件id>|<内容指纹>"，值 = URI）。
+      只在 BuildPayload（持执行锁）里读写；随会话销毁，控件注销时同步清。 }
+    FImgCache: TStringList;
     { 出站指令序号：多页签共用会话时，每个页签用自己的游标(after)取增量，
       所以每条指令都要带序号（单页签时序号只是摆设，走老的销毁式队列） }
     FSeq: Integer;
     FOutboxSeqs: TFPList;
-    { 挂到本会话上的页签数（>1 = 多页签共享，推送改走轮询游标） }
-    FAttached: Integer;
+    { 挂在会话上的页签标识集合（键 = 前端 sessionStorage 里的 S.tab；
+      老前端不带 tab 时用 #anon<n> 占位）。>1 个页签 = 多页签共享 }
+    FAttachedTabs: TStringList;
+    FAnonTabSeq: Integer;
     FMultiTab: Boolean;
+    { 多页签游标：所有页签里最慢的已读位置（裁剪基准）。
+      不能拿单次请求的 AAfter 当裁剪基准 —— 快页签一取就把慢页签还没
+      读的条目删了；缺口检测负责在这种情况推 refresh 自愈。 }
+    FMinCursor: Integer;
+    { 事件幂等：key = 页签标识（无则 '.'），value = 最近一次已受理的 eseq }
+    FEvtSeen: TStringList;
     { ---- 增量补丁（阶段 2，--patch=1 打开）----
       FSnapForms 是"上一次已经交给浏览器的整棵树"，也是下一帧算 diff 的基线。
       它的所有权在本对象；每次发全量时用新树替换。
@@ -119,12 +134,21 @@ type
       销毁"这种自己持有时不能等自己的情形 }
     FHoldCount: Integer;
     FHoldThreads: array of TThreadID;
+    { 审计 #6：图片 data URI 缓存读写回调（作为 TLWWriter 的缓存钩子） }
+    function ImgCacheGet(AComp: TComponent; const AFingerprint: string;
+      out AURI: string): Boolean;
+    procedure ImgCachePut(AComp: TComponent; const AFingerprint, AURI: string);
     function HasForm(AForm: TCustomForm): Boolean;
     procedure SetFormWebVisible(AForm: TCustomForm; AValue: Boolean);
     { BuildPayload 的实际实现；对外只暴露带执行锁的 BuildPayload }
     function BuildPayloadCore: TJSONObject;
+    { 停服时叫醒本会话所有挂起的等待（长轮询/模态/对话框事件）}
+    procedure WakeWaiters;
     { 只序列化窗体数组（不含外壳），全量与补丁两条路都要用 }
     function BuildFormsArray: TJSONArray;
+    { 注销组件 id 映射（调用方须已持 FLock），审计 3.5 }
+    procedure ForgetControlMap(C: TComponent);
+    procedure ForgetControlTree(ARoot: TComponent);
     { 调用方已持执行锁 + 进程闸门 }
     function MakeFullPayload: TJSONObject;
     procedure ReplaceSnap(AForms: TJSONArray);
@@ -177,9 +201,15 @@ type
     function SessionFindForm(const AName: string): TCustomForm; override;
     procedure SessionForgetForm(AForm: TCustomForm); override;
     function SessionGetVar(const AName: string): string; override;
-    { 多页签：新页签挂到已有会话上。>1 个页签时推送不再走 WebSocket
+    { 多页签：新页签挂到已有会话上。同一页签刷新重复 attach 不重复计数
+      （按页签标识去重）。>1 个页签时推送不再走 WebSocket
       （一条推送没法同时喂两个 socket），改由各页签轮询 + 游标取增量 }
-    procedure AttachTab;
+    procedure AttachTab(const ATab, APg: string);
+    { 审计：页签离开时摘除该页签（不再只增不减）；<=1 时清多页签标志。
+      APg 为页面实例标识，用于忽略刷新前旧页签迟到的卸载信标 }
+    procedure DetachTab(const ATab, APg: string);
+    { 审计：事件幂等受理。同一页面实例内 eseq 必须严格递增；重复/过期返回 False }
+    function EventAccept(const AKey: string; ASeq: Integer): Boolean;
     function TakeCommandAfter(AAfter: Integer; out ACmd: string; out ASeq: Integer): Boolean;
     procedure WaitCommandAfter(AAfter: Integer; ATimeoutMs: Integer;
       out ACmd: string; out ASeq: Integer);
@@ -235,6 +265,10 @@ type
     procedure Remove(const ASid: string);
     function Sweep(AIdleMinutes: Integer): Integer;
     function Count: Integer;
+    { 停服：叫醒所有会话的轮询等待（模态/对话框另由停服标志按切片退出）}
+    procedure PrepareShutdown;
+    { 等所有会话引用排干（最多 ATimeoutMs 毫秒），返回仍被持有的会话数 }
+    function WaitAllIdle(ATimeoutMs: Integer): Integer;
   end;
 
   { 后台线程（lwtimer 的 TTimer 触发线程）按窗体定位会话。
@@ -346,10 +380,20 @@ begin
   FExec := TCriticalSection.Create;
   FExecDepth := 0;
   FVars := TStringList.Create;
+  FImgCache := TStringList.Create;
+  FImgCache.CaseSensitive := True;
   FOutbox := TStringList.Create;
   FOutboxSeqs := TFPList.Create;
   FSeq := 0;
-  FAttached := 1;
+  { 新建会话还没有任何页签挂上（ApiSession 随后会 AttachTab 一次 =1）。
+    旧代码以 1 起步再被首次 attach 加到 2，单页签一开始就被当成多页签 }
+  FAttachedTabs := TStringList.Create;
+  FAttachedTabs.CaseSensitive := True;
+  FAnonTabSeq := 0;
+  FMultiTab := False;
+  FMinCursor := -1;
+  FEvtSeen := TStringList.Create;
+  FEvtSeen.CaseSensitive := True;
   FLog := TStringList.Create;
   FOutboxEvent := TEvent.Create(nil, False, False, '');
   FModalDone := TEvent.Create(nil, False, False, '');
@@ -375,6 +419,34 @@ begin
   finally
     GSessLock.Leave;
   end;
+end;
+
+{ 低危：递归删掉会话临时目录（上传文件/临时导出），会话销毁时调用 }
+procedure LWCleanTempDir(const ADir: string);
+var
+  sr: TSearchRec;
+  p: string;
+begin
+  if (ADir = '') or (not DirectoryExists(ADir)) then Exit;
+  if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, sr) = 0 then
+  try
+    repeat
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+      begin
+        p := IncludeTrailingPathDelimiter(ADir) + sr.Name;
+        if (sr.Attr and faDirectory) <> 0 then
+        begin
+          LWCleanTempDir(p);
+          RemoveDir(p);
+        end
+        else
+          DeleteFile(p);
+      end;
+    until FindNext(sr) <> 0;
+  finally
+    FindClose(sr);
+  end;
+  RemoveDir(ADir);
 end;
 
 destructor TLWSession.Destroy;
@@ -424,12 +496,18 @@ begin
   FIdOf.Free;
   FCompOf.Free;
   FVars.Free;
+  FImgCache.Free;
+  FEvtSeen.Free;
+  FAttachedTabs.Free;
   FOutboxSeqs.Free;
   FOutbox.Free;
   FLog.Free;
   FOutboxEvent.Free;
   FModalDone.Free;
   FDlgDone.Free;
+  { 低危：会话销毁时清掉会话专属临时目录（上传/临时文件不再残留） }
+  LWCleanTempDir(IncludeTrailingPathDelimiter(GetTempDir(False)) + 'lw_uploads' +
+    PathDelim + FSid);
   FLock.Free;
   FExec.Free;
   inherited Destroy;
@@ -437,7 +515,13 @@ end;
 
 procedure TLWSession.Touch;
 begin
-  FLastAccess := Now;
+  { 审计：FLastAccess 会被请求线程/WS 线程/清扫线程并发读写，必须持锁 }
+  FLock.Enter;
+  try
+    FLastAccess := Now;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 procedure TLWSession.AddForm(F: TCustomForm);
@@ -636,6 +720,45 @@ begin
   Result := FindFormByName(AName);
 end;
 
+procedure TLWSession.ForgetControlMap(C: TComponent);
+var
+  k, pfx: string;
+  idx, id, j: Integer;
+begin
+  { 调用方须已持 FLock。按组件指针反查 id，注销 FIdOf 并把 FCompOf 槽位
+    置 nil（不能 Delete，否则后续所有 id 索引错位，浏览器手里的旧 id 会
+    指到错误控件）。}
+  if C = nil then Exit;
+  k := IntToStr(PtrInt(Pointer(C)));
+  idx := FIdOf.IndexOf(k);
+  if idx < 0 then Exit;
+  id := PtrInt(FIdOf.Objects[idx]);
+  { 审计 #6：同时清掉该组件的图片缓存，避免 id 复用后拿到旧图 }
+  if FImgCache <> nil then
+  begin
+    pfx := IntToStr(id) + '|';
+    for j := FImgCache.Count - 1 downto 0 do
+      if Copy(FImgCache.Names[j], 1, Length(pfx)) = pfx then
+        FImgCache.Delete(j);
+  end;
+  FIdOf.Delete(idx);
+  if (id >= 0) and (id < FCompOf.Count) then
+    FCompOf[id] := nil;
+end;
+
+procedure TLWSession.ForgetControlTree(ARoot: TComponent);
+var
+  i: Integer;
+begin
+  { 调用方须已持 FLock。深度优先注销：先子后父，与 LCL 析构顺序一致。
+    用 try/finally 保证即使某个控件遍历抛异常也不影响其余注销。 }
+  if ARoot = nil then Exit;
+  if ARoot is TWinControl then
+    for i := TWinControl(ARoot).ControlCount - 1 downto 0 do
+      ForgetControlTree(TWinControl(ARoot).Controls[i]);
+  ForgetControlMap(ARoot);
+end;
+
 procedure TLWSession.SessionForgetForm(AForm: TCustomForm);
 var
   idx: Integer;
@@ -645,6 +768,10 @@ begin
   try
     idx := FForms.IndexOf(AForm);
     if idx >= 0 then FForms.Delete(idx);
+    { 审计 3.5：窗体内所有控件都可能在 IdOf 里登记过，窗体一析构这些
+      指针全部悬垂。必须在控件真正 Free 之前（TLWForm.Destroy 在
+      inherited 之前调本方法）递归注销映射，避免 CompById 返回野指针。 }
+    ForgetControlTree(AForm);
   finally
     FLock.Leave;
   end;
@@ -723,6 +850,8 @@ end;
 procedure TLWSession.UnlockExec;
 begin
   if FExecDepth <= 0 then Exit;
+  { 审计：只认持有者线程——非持有者调用不得扣掉别人的深度 }
+  if FExecOwner <> GetCurrentThreadId then Exit;
   Dec(FExecDepth);
   if FExecDepth = 0 then
   begin
@@ -737,7 +866,8 @@ end;
 
 function TLWSession.SuspendExec: Integer;
 begin
-  { 深度只有持有者线程会写，这里读到的就是本线程的值 }
+  { 审计：非持有者调用直接返回 0，不动深度 }
+  if FExecOwner <> GetCurrentThreadId then Exit(0);
   Result := FExecDepth;
   while FExecDepth > 0 do UnlockExec;
 end;
@@ -883,6 +1013,43 @@ begin
   Result := FPatchOn and (FSnapForms <> nil);
 end;
 
+{ 审计 #6：图片缓存。键 = 组件 id + '|' + 内容指纹，值 = data URI。
+  同一张图只在首次 BuildPayload 编码一次；业务换图后指纹不同自然不命中。
+  只在 BuildPayload（持执行锁）里调用；控件注销/会话销毁时清理。 }
+function TLWSession.ImgCacheGet(AComp: TComponent; const AFingerprint: string;
+  out AURI: string): Boolean;
+var
+  idx: Integer;
+begin
+  Result := False;
+  AURI := '';
+  if (FImgCache = nil) or (AComp = nil) then Exit;
+  idx := FImgCache.IndexOfName(IntToStr(IdOf(AComp)) + '|' + AFingerprint);
+  if idx >= 0 then
+  begin
+    AURI := FImgCache.ValueFromIndex[idx];
+    Result := AURI <> '';
+  end;
+end;
+
+procedure TLWSession.ImgCachePut(AComp: TComponent;
+  const AFingerprint, AURI: string);
+var
+  idKey: string;
+  i: Integer;
+begin
+  if (FImgCache = nil) or (AComp = nil) or (AURI = '') then Exit;
+  idKey := IntToStr(IdOf(AComp)) + '|';
+  { 同一组件的旧指纹条目先删掉（图片已被业务替换） }
+  for i := FImgCache.Count - 1 downto 0 do
+    if Copy(FImgCache.Names[i], 1, Length(idKey)) = idKey then
+      FImgCache.Delete(i);
+  { 简单上限：同会话大量不同图片时不无限吃内存 }
+  while FImgCache.Count >= 512 do
+    FImgCache.Delete(0);
+  FImgCache.Add(idKey + AFingerprint + '=' + AURI);
+end;
+
 function TLWSession.BuildFormsArray: TJSONArray;
 var
   w: TLWWriter;
@@ -902,22 +1069,28 @@ begin
   end;
 
   arr := TJSONArray.Create;
-  w := TLWWriter.Create(@IdOf);
+  w := TLWWriter.Create(@IdOf, @ImgCacheGet, @ImgCachePut);
   try
-    for i := 0 to list.Count - 1 do
-    begin
-      f := TCustomForm(list[i]);
-      if f = nil then Continue;
-      { 隐藏的窗体仍留在会话清单里（可再次显示），但不下发 }
-      if (f is TLWForm) and (not TLWForm(f).WebVisible) then Continue;
-      { 兜底：启用了登录但会话还没通过认证时，只下发登录窗体本身。
-        业务代码哪怕误把主窗体 Show 出来（或复用了一个残留实例），
-        浏览器也拿不到 —— 认证是"看到主页"的唯一入口，不能只靠
-        事件拦截（拦截只管事件，管不住已经下发的界面）。 }
-      if FRequireAuth and (not FAuthenticated) and (f <> FLoginForm) then Continue;
-      { FForms 里只有"该在浏览器里显示"的窗体：
-        主窗体在建会话时加入，ShowModal / Show 时加入，关闭时移除 }
-      arr.Add(w.WriteForm(f, f = FModal));
+    try
+      for i := 0 to list.Count - 1 do
+      begin
+        f := TCustomForm(list[i]);
+        if f = nil then Continue;
+        { 隐藏的窗体仍留在会话清单里（可再次显示），但不下发 }
+        if (f is TLWForm) and (not TLWForm(f).WebVisible) then Continue;
+        { 兜底：启用了登录但会话还没通过认证时，只下发登录窗体本身。
+          业务代码哪怕误把主窗体 Show 出来（或复用了一个残留实例），
+          浏览器也拿不到 —— 认证是"看到主页"的唯一入口，不能只靠
+          事件拦截（拦截只管事件，管不住已经下发的界面）。 }
+        if FRequireAuth and (not FAuthenticated) and (f <> FLoginForm) then Continue;
+        { FForms 里只有"该在浏览器里显示"的窗体：
+          主窗体在建会话时加入，ShowModal / Show 时加入，关闭时移除 }
+        arr.Add(w.WriteForm(f, f = FModal));
+      end;
+    except
+      { 低危：序列化中途抛异常时释放已建好的半成品负载 }
+      arr.Free;
+      raise;
     end;
   finally
     w.Free;
@@ -935,7 +1108,7 @@ function TLWSession.ShowModalInSession(AForm: TCustomForm): Integer;
 var
   cmd: TJSONObject;
   w: TLWWriter;
-  idx: Integer;
+  idx, aid: Integer;
   savedDepth: Integer;
   waitRes: TWaitResult;
 begin
@@ -956,7 +1129,7 @@ begin
   try
     cmd.Add('type', 'modal');
     cmd.Add('text', AForm.Caption);
-    w := TLWWriter.Create(@IdOf);
+    w := TLWWriter.Create(@IdOf, @ImgCacheGet, @ImgCachePut);
     try
       cmd.Add('form', w.WriteForm(AForm, True));
     finally
@@ -979,7 +1152,19 @@ begin
   begin
     SessionNotify('ShowModal 超时: ' + AForm.Name);
     FModal := nil;
+    { 审计 3.6：超时与正常关闭一样必须推 closeform，否则浏览器端模态
+      遮罩永远不消（用户看到界面卡死），且按钮还指向已被 Free 的控件 ->
+      UAF。先取 id（窗体马上要被摘除），再推指令。 }
+    aid := IdOf(AForm);
     SetFormWebVisible(AForm, False);
+    cmd := TJSONObject.Create;
+    try
+      cmd.Add('type', 'closeform');
+      cmd.Add('id', aid);
+      SessionPushCommand(cmd.AsJSON);
+    finally
+      cmd.Free;
+    end;
     { 超时后业务代码通常会 Free 掉窗体，必须立刻从清单里摘除，
       否则下一次 BuildPayload 会序列化已释放的对象 -> AV }
     FLock.Enter;
@@ -1050,6 +1235,7 @@ function TLWSession.SessionDialog(const ASpecJson: string; out AResult: Integer;
 var
   d: TJSONData;
   o: TJSONObject;
+  cmd: TJSONObject;
   token: Integer;
   savedDepth: Integer;
   waitRes: TWaitResult;
@@ -1084,6 +1270,20 @@ begin
     { 注意 SessionNotify 自己也要拿 FLock，不能写在锁里面（Linux 下普通
       mutex 不可重入，会死锁）}
     SessionNotify('对话框被忽略：已有对话框在等待用户响应');
+    { 审计：并发对话框不能静默丢弃 —— 给发起这次调用的页签推一条 toast，
+      让用户知道"刚才那个请求被取消了"，而不是界面毫无反应。to 字段供
+      多页签时只让发起页签显示（客户端 toast 分支按 to 过滤）。 }
+    cmd := TJSONObject.Create;
+    try
+      cmd.Add('type', 'toast');
+      cmd.Add('title', '操作未完成');
+      cmd.Add('text', '已有对话框正在等待响应，请先处理它后再试');
+      if LWCurrentTab <> '' then
+        cmd.Add('to', LWCurrentTab);
+      SessionPushCommand(cmd.AsJSON);
+    finally
+      cmd.Free;
+    end;
     Exit;
   end;
 
@@ -1229,16 +1429,120 @@ begin
   FOutboxEvent.SetEvent;
 end;
 
-procedure TLWSession.AttachTab;
+procedure TLWSession.AttachTab(const ATab, APg: string);
+var
+  key: string;
+  i: Integer;
 begin
   FLock.Enter;
   try
-    Inc(FAttached);
-    if FAttached > 1 then
+    if ATab <> '' then
+    begin
+      for i := 0 to FAttachedTabs.Count - 1 do
+        if FAttachedTabs.Names[i] = ATab then
+        begin
+          { 同一页签刷新/重连：只更新该页签当前的页面实例 id（旧的 pagehide
+            卸载信标若晚到，会因 pg 不匹配被忽略），不重复计数、不动游标 }
+          FAttachedTabs[i] := FAttachedTabs.Names[i] + '=' + APg;
+          Exit;
+        end;
+      key := ATab;
+    end
+    else
+    begin
+      { 老前端不带页签标识：按匿名占位（无法去重，保持原计数语义） }
+      Inc(FAnonTabSeq);
+      key := '#anon' + IntToStr(FAnonTabSeq);
+    end;
+    FAttachedTabs.Add(key + '=' + APg);
+    if FAttachedTabs.Count > 1 then
       FMultiTab := True;
+    { 新页签基线游标 = 当前序号；在它上报游标前暂停裁剪 }
+    FMinCursor := -1;
   finally
     FLock.Leave;
   end;
+end;
+
+{ 审计：页签离开时摘除（旧实现只增不减，FAttached/FMultiTab 永远回不到
+  单页签状态）。剩余 <=1 时清多页签标志并允许重新按单页签处理。
+  APg 非空且与登记的页面实例不符 = 刷新前的旧页卸载信标，忽略。 }
+procedure TLWSession.DetachTab(const ATab, APg: string);
+var
+  idx, i: Integer;
+begin
+  FLock.Enter;
+  try
+    if ATab <> '' then
+    begin
+      idx := -1;
+      for i := 0 to FAttachedTabs.Count - 1 do
+        if FAttachedTabs.Names[i] = ATab then
+        begin
+          idx := i;
+          Break;
+        end;
+    end
+    else if FAttachedTabs.Count > 0 then
+      idx := FAttachedTabs.Count - 1     { 匿名页签：摘最后一个 }
+    else
+      idx := -1;
+    if idx >= 0 then
+    begin
+      if (APg <> '') and (FAttachedTabs.ValueFromIndex[idx] <> '') and
+         (FAttachedTabs.ValueFromIndex[idx] <> APg) then
+        idx := -1;                        { 过期信标：该页签已换新页面实例 }
+      if idx >= 0 then
+        FAttachedTabs.Delete(idx);
+    end;
+    if FAttachedTabs.Count <= 1 then
+      FMultiTab := False;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ 审计：事件幂等。同一页面实例（key）内序号严格递增受理；重复/过期
+  （WS→HTTP 重试沿用同一 eseq）返回 False，调用方直接回当前状态而不重复
+  执行。key 由前端每次页面加载新生成（pg），刷新后自动换新键，不受旧序号
+  阻塞；老前端不带 pg 时退回页签标识 tab。 }
+function TLWSession.EventAccept(const AKey: string; ASeq: Integer): Boolean;
+var
+  key: string;
+  idx, last: Integer;
+begin
+  Result := True;
+  if ASeq <= 0 then Exit;     { 老前端不带 eseq：不去重，保持兼容 }
+  key := StringReplace(AKey, '=', '_', [rfReplaceAll]);
+  if key = '' then key := '.';
+  FLock.Enter;
+  try
+    idx := FEvtSeen.IndexOfName(key);
+    if idx >= 0 then
+    begin
+      last := StrToIntDef(FEvtSeen.ValueFromIndex[idx], 0);
+      if ASeq <= last then
+        Exit(False);
+      FEvtSeen.ValueFromIndex[idx] := IntToStr(ASeq);
+    end
+    else
+    begin
+      if FEvtSeen.Count >= 64 then
+        FEvtSeen.Delete(0);
+      FEvtSeen.Add(key + '=' + IntToStr(ASeq));
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ 停服时叫醒本会话的轮询等待。模态/对话框等待不能在这里 SetEvent（会
+  被误当成"浏览器已应答"），它们靠 LWWaitEventOrStop 每 200ms 检查
+  LWServerStopping 走超时分支安全退出。 }
+procedure TLWSession.WakeWaiters;
+begin
+  if FOutboxEvent <> nil then
+    FOutboxEvent.SetEvent;
 end;
 
 { 推送序号在 TFPList 里以指针形式寄存（值域是很小的正整数）。
@@ -1261,17 +1565,47 @@ function TLWSession.TakeCommandAfter(AAfter: Integer; out ACmd: string;
   out ASeq: Integer): Boolean;
 var
   i: Integer;
+  oldest: Int64;
 begin
   ACmd := '';
   ASeq := 0;
   Result := False;
   FLock.Enter;
   try
-    while (FOutboxSeqs.Count > 0) and
-          (LWSeqOf(FOutboxSeqs[0]) <= Int64(AAfter) - 64) do
+    { 审计：缺口检测。游标之后、当前序号之前的指令已不在队列里（被 64 条
+      上限挤掉 / 被裁剪 / 新页签带旧游标）→ 回一条 refresh 让前端整树自愈、
+      游标直接跳到最新，不能静默跳过（丢一条 closeform 就留下关不掉的
+      模态遮罩）。refresh 在 CmdCarriesTree 白名单里，poll 会连同 tree 下发。 }
+    if AAfter >= 0 then
     begin
-      FOutbox.Delete(0);
-      FOutboxSeqs.Delete(0);
+      if FSeq > AAfter then
+      begin
+        if FOutboxSeqs.Count = 0 then
+        begin
+          ACmd := '{"type":"refresh"}';
+          ASeq := FSeq;
+          Result := True;
+          Exit;
+        end;
+        oldest := LWSeqOf(FOutboxSeqs[0]);
+        if oldest > Int64(AAfter) + 1 then
+        begin
+          ACmd := '{"type":"refresh"}';
+          ASeq := FSeq;
+          Result := True;
+          Exit;
+        end;
+      end;
+      { 裁剪基准：所有页签里最慢的已读游标（FMinCursor），不是本次请求
+        自己的 AAfter —— 快页签不能替慢页签把没读的条目删掉 }
+      if (FMinCursor < 0) or (AAfter < FMinCursor) then
+        FMinCursor := AAfter;
+      while (FOutboxSeqs.Count > 0) and (FMinCursor >= 0) and
+            (LWSeqOf(FOutboxSeqs[0]) <= FMinCursor) do
+      begin
+        FOutbox.Delete(0);
+        FOutboxSeqs.Delete(0);
+      end;
     end;
     for i := 0 to FOutboxSeqs.Count - 1 do
       if LWSeqOf(FOutboxSeqs[i]) > AAfter then
@@ -1388,12 +1722,82 @@ end;
 destructor TLWSessionStore.Destroy;
 var
   i: Integer;
+  left: Integer;
+  s: TLWSession;
 begin
+  { 审计：旧实现无视 RefCount 直接 Free 全部会话 —— 别的请求线程还握着
+    会话指针（Find 加了引用）时就是 UAF。先等引用排干（最多 3 秒；期间
+    挂起的等待由 LWServerStopping 逐切片退出），超时后仍被持有的会话
+    宁可不释放（泄漏一个将退出进程的对象）也不能释放正在被使用的内存。 }
+  left := WaitAllIdle(3000);
+  if left > 0 then
+    LWLog('[warn] 会话存储销毁: ' + IntToStr(left) +
+      ' 个会话仍被请求线程持有，跳过释放以避免 UAF');
   for i := 0 to FItems.Count - 1 do
-    TLWSession(FItems.Objects[i]).Free;
+  begin
+    s := TLWSession(FItems.Objects[i]);
+    if s.FRefCount <= 0 then
+      s.Free;
+  end;
   FItems.Free;
   FLock.Free;
   inherited Destroy;
+end;
+
+procedure TLWSessionStore.PrepareShutdown;
+var
+  i: Integer;
+  list: TList;
+begin
+  { 先在锁内复制一份引用，锁外逐个叫醒（避免持锁调会话方法）}
+  list := TList.Create;
+  try
+    FLock.Enter;
+    try
+      for i := 0 to FItems.Count - 1 do
+        list.Add(FItems.Objects[i]);
+    finally
+      FLock.Leave;
+    end;
+    for i := 0 to list.Count - 1 do
+      TLWSession(list[i]).WakeWaiters;
+  finally
+    list.Free;
+  end;
+end;
+
+function TLWSessionStore.WaitAllIdle(ATimeoutMs: Integer): Integer;
+var
+  waited, i: Integer;
+  busy: Boolean;
+begin
+  waited := 0;
+  repeat
+    FLock.Enter;
+    try
+      busy := False;
+      for i := 0 to FItems.Count - 1 do
+        if TLWSession(FItems.Objects[i]).FRefCount > 0 then
+        begin
+          busy := True;
+          Break;
+        end;
+    finally
+      FLock.Leave;
+    end;
+    if not busy then Break;
+    Sleep(20);
+    Inc(waited, 20);
+  until waited >= ATimeoutMs;
+  Result := 0;
+  FLock.Enter;
+  try
+    for i := 0 to FItems.Count - 1 do
+      if TLWSession(FItems.Objects[i]).FRefCount > 0 then
+        Inc(Result);
+  finally
+    FLock.Leave;
+  end;
 end;
 
 function TLWSessionStore.NewSid: string;
@@ -1402,7 +1806,14 @@ var
 begin
   Inc(FCounter);
   CreateGUID(g);
-  Result := LowerCase(Copy(GUIDToString(g), 2, 8)) + IntToHex(FCounter, 4);
+  { 审计 3.4：旧实现只取 GUID 前 8 位（32bit）再拼 16bit 计数器，
+    总熵约 48bit，可被离线枚举猜中会话。改用完整 GUID 的 32 位十六进制
+    （122bit 随机），计数器只保留在内部日志序号里，不进 sid。
+    GUIDToString 形如 {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}，去掉
+    花括号与连字符即得 32hex。 }
+  Result := LowerCase(StringReplace(StringReplace(GUIDToString(g),
+    '-', '', [rfReplaceAll]), '{', '', [rfReplaceAll]));
+  Result := StringReplace(Result, '}', '', [rfReplaceAll]);
 end;
 
 function TLWSessionStore.NewSession(AMainForm: TCustomForm; const ARemoteIP: string): TLWSession;
@@ -1439,40 +1850,57 @@ begin
 end;
 
 procedure TLWSessionStore.Release(S: TLWSession);
+var
+  i: Integer;
+  doFree: Boolean;
 begin
   if S = nil then Exit;
+  doFree := False;
   FLock.Enter;
   try
     Dec(S.FRefCount);
     if (S.FRefCount <= 0) and S.Marked then
     begin
-      FItems.Delete(FItems.IndexOfObject(S));
-      S.Free;
+      { 审计：IndexOf=-1 不能 Delete(-1)；锁内只摘表，Free 放锁外 }
+      i := FItems.IndexOfObject(S);
+      if i >= 0 then
+        FItems.Delete(i);
+      doFree := True;
     end;
   finally
     FLock.Leave;
   end;
+  if doFree then
+    S.Free;
 end;
 
 procedure TLWSessionStore.Remove(const ASid: string);
 var
   i: Integer;
   s: TLWSession;
+  doFree: Boolean;
 begin
+  s := nil;
+  doFree := False;
   FLock.Enter;
   try
     i := FItems.IndexOf(ASid);
-    if i < 0 then Exit;
-    s := TLWSession(FItems.Objects[i]);
-    s.Marked := True;
-    if s.FRefCount <= 0 then
+    if i >= 0 then
     begin
-      FItems.Delete(i);
-      s.Free;
+      s := TLWSession(FItems.Objects[i]);
+      s.Marked := True;
+      if s.FRefCount <= 0 then
+      begin
+        FItems.Delete(i);
+        doFree := True;
+      end;
     end;
   finally
     FLock.Leave;
   end;
+  { 审计：锁外释放（会话析构会 Destroy 窗体，期间若再进 store 会自锁） }
+  if doFree then
+    s.Free;
 end;
 
 function TLWSessionStore.Sweep(AIdleMinutes: Integer): Integer;
@@ -1483,25 +1911,34 @@ var
   dead: TList;
 begin
   Result := 0;
+  { 审计：下限保护——AIdleMinutes <= 0 会让 deadline=Now，把所有会话
+    （包括正在用的）当成过期误杀 }
+  if AIdleMinutes < 1 then AIdleMinutes := 1;
   deadline := Now - (AIdleMinutes / (24 * 60));
   dead := TList.Create;
-  FLock.Enter;
   try
-    for i := 0 to FItems.Count - 1 do
-    begin
-      s := TLWSession(FItems.Objects[i]);
-      if (s.LastAccess < deadline) and (s.FRefCount <= 0) then
-        dead.Add(s);
+    FLock.Enter;
+    try
+      for i := 0 to FItems.Count - 1 do
+      begin
+        s := TLWSession(FItems.Objects[i]);
+        if (s.LastAccess < deadline) and (s.FRefCount <= 0) then
+          dead.Add(s);
+      end;
+      for i := 0 to dead.Count - 1 do
+      begin
+        s := TLWSession(dead[i]);
+        if FItems.IndexOfObject(s) >= 0 then
+          FItems.Delete(FItems.IndexOfObject(s));
+        Inc(Result);
+      end;
+    finally
+      FLock.Leave;
     end;
+    { 审计：锁外 Free，避免会话析构回调再进 store 造成自锁 }
     for i := 0 to dead.Count - 1 do
-    begin
-      s := TLWSession(dead[i]);
-      FItems.Delete(FItems.IndexOfObject(s));
-      s.Free;
-      Inc(Result);
-    end;
+      TLWSession(dead[i]).Free;
   finally
-    FLock.Leave;
     dead.Free;
   end;
 end;

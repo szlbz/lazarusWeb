@@ -78,7 +78,7 @@ type
     property ChartType: TLWChartType read FChartType write FChartType default ctLine;
     property Title: string read FTitle write FTitle;
     property Categories: TStrings read FCategories write SetCategories;
-    property Series: TLWSeriesCollection read FSeries write FSeries;
+    property Series: TLWSeriesCollection read FSeries;   { 低危：去掉外部可替换集合的 write }
     property Align;
     property Anchors;
     property BevelOuter;

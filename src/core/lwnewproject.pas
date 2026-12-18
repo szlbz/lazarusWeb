@@ -960,10 +960,13 @@ function WriteText(const APath, AText: string; out AErr: string): Boolean;
 var
   fs: TFileStream;
   b: RawByteString;
+  tmp: string;
 begin
   Result := False;
+  { 中危 4.4：原子写——先写 .tmp 再改名，写入中断/磁盘满不会留下半个工程文件 }
+  tmp := APath + '.tmp';
   try
-    fs := TFileStream.Create(APath, fmCreate);
+    fs := TFileStream.Create(tmp, fmCreate);
     try
       b := AText;
       if b <> '' then
@@ -971,10 +974,21 @@ begin
     finally
       fs.Free;
     end;
+    if FileExists(APath) then
+      DeleteFile(APath);
+    if not RenameFile(tmp, APath) then
+    begin
+      DeleteFile(tmp);
+      AErr := APath + ': 无法将临时文件改名为目标文件';
+      Exit;
+    end;
     Result := True;
   except
     on E: Exception do
+    begin
+      DeleteFile(tmp);
       AErr := APath + ': ' + E.Message;
+    end;
   end;
 end;
 
@@ -1247,6 +1261,12 @@ begin
     Exit;
   end;
   d := IncludeTrailingPathDelimiter(ADir);
+  { 中危 4.4：同名工程已存在就拒绝覆盖，避免把用户现有工程冲掉 }
+  if FileExists(d + O.Name + '.lpr') or FileExists(d + O.Name + '.lpi') then
+  begin
+    AErr := '目标目录已存在同名工程 ' + O.Name + '，已拒绝覆盖: ' + d;
+    Exit;
+  end;
   if not ForceDirectories(ExcludeTrailingPathDelimiter(d)) then
   begin
     AErr := '无法创建目录: ' + d;

@@ -41,9 +41,18 @@ uses
   ;
 
 type
+  { 审计 #6：会话级图片编码缓存回调。Writer 编码前先按"组件 + 内容指纹"查
+    缓存，命中直接复用 data URI；未命中编码后回填。nil = 不缓存（兼容）。 }
+  TLWImageCacheGet = function(AComp: TComponent; const AFingerprint: string;
+    out AURI: string): Boolean of object;
+  TLWImageCachePut = procedure(AComp: TComponent; const AFingerprint,
+    AURI: string) of object;
+
   TLWWriter = class
   private
     FIds: TLWIdFunc;
+    FImgCacheGet: TLWImageCacheGet;
+    FImgCachePut: TLWImageCachePut;
     function NodeId(C: TComponent): Integer;
     function CaptionOf(C: TControl): string;
     { 控件的 ShowAccelChar 被显式关掉了吗（关掉时 Caption 里的 & 是字面量）}
@@ -54,7 +63,9 @@ type
     { 左侧折叠菜单（TLWSideMenu）：菜单树 + 单项图标（PNG data URI）}
     function WriteSideItems(MI: TMenuItem): TJSONArray;
     function WriteSideMenu(SM: TLWSideMenu): TJSONObject;
-    function BitmapDataURI(B: TBitmap): string;
+    function ImageFingerprint(B: TBitmap): string;
+    function ImageURI(AComp: TComponent; AGraphic: TGraphic): string;
+    function BitmapDataURI(AComp: TComponent; B: TBitmap): string;
     function FindSideMenu(AForm: TCustomForm): TLWSideMenu;
     function StatusPanels(SB: TStatusBar): TJSONArray;
     function StatusInfo(SB: TStatusBar; AForm: TCustomForm): TJSONObject;
@@ -68,8 +79,8 @@ type
     procedure WriteKindPropsBody(C: TControl; const AKind: string; O: TJSONObject);
     function MakeBase(C: TControl; const AKind: string): TJSONObject;
     procedure WriteImage(C: TImage; O: TJSONObject);
-    procedure WritePicture(pic: TPicture; AStretch, ACenter: Boolean;
-      O: TJSONObject);
+    procedure WritePicture(AComp: TComponent; pic: TPicture;
+      AStretch, ACenter: Boolean; O: TJSONObject);
     procedure WriteGrid(G: TStringGrid; O: TJSONObject);
     procedure WriteDrawGrid(G: TDrawGrid; O: TJSONObject);
     procedure WriteDBGrid(G: TDBGrid; O: TJSONObject);
@@ -83,9 +94,12 @@ type
     procedure WriteTree(T: TTreeView; O: TJSONObject);
     procedure WriteListView(L: TListView; O: TJSONObject);
     function TreeNodeJson(T: TTreeView; N: TTreeNode;
-      ADbTree: TLWDBTreeView): TJSONObject;
+      ADbTree: TLWDBTreeView; var ABudget: Integer;
+      var ATruncated: Boolean): TJSONObject;
   public
-    constructor Create(AIds: TLWIdFunc);
+    constructor Create(AIds: TLWIdFunc;
+      AImgCacheGet: TLWImageCacheGet = nil;
+      AImgCachePut: TLWImageCachePut = nil);
     destructor Destroy; override;
     function WriteForm(AForm: TCustomForm; AIsModal: Boolean): TJSONObject;
     function WriteControl(C: TControl): TJSONObject;
@@ -125,6 +139,11 @@ function LWRegisteredKind(C: TControl): string;
   读不到的属性静默跳过：第三方控件的 published 表随版本变，不能因此失败。 }
 procedure LWBindPublishedProps(C: TControl; O: TJSONObject;
   const AProps: array of string);
+
+{ 审计 #8：htmlframe 内容可选消毒钩子。nil（默认）= 原样下发，保持兼容；
+  业务/安全要求时赋一个函数指针即在服务端过滤 HTML。 }
+var
+  LWHTMLFrameSanitize: function(const AHTML: string): string = nil;
 
 implementation
 
@@ -610,10 +629,13 @@ begin
   else Result := 'unknown';
 end;
 
-constructor TLWWriter.Create(AIds: TLWIdFunc);
+constructor TLWWriter.Create(AIds: TLWIdFunc;
+  AImgCacheGet: TLWImageCacheGet; AImgCachePut: TLWImageCachePut);
 begin
   inherited Create;
   FIds := AIds;
+  FImgCacheGet := AImgCacheGet;
+  FImgCachePut := AImgCachePut;
 end;
 
 destructor TLWWriter.Destroy;
@@ -811,8 +833,8 @@ begin
   end;
   { 按钮即使是"模态结果按钮"也必须回传点击，交给服务端处理 ModalResult }
   force := False;
-  if (C is TButton) then
-    force := TButton(C).ModalResult <> mrNone;
+  if (C is TCustomButton) then
+    force := TCustomButton(C).ModalResult <> mrNone;
   o.Add('ev', WriteEvents(C, force));
   { 右键菜单：TControl.PopupMenu 挂哪个就写哪个。菜单项照旧用
     WriteMenuItems（和主菜单同一套结构与事件），浏览器端 contextmenu 弹出来 }
@@ -821,37 +843,99 @@ begin
   Result := o;
 end;
 
-procedure TLWWriter.WritePicture(pic: TPicture; AStretch, ACenter: Boolean;
-  O: TJSONObject);
+{ 图片内容指纹：宽高 + 扫描行 FNV-1a 64 位哈希。图片没变时指纹一致，
+  命中会话缓存跳过 PNG 重编码 + Base64；业务换了图片则指纹变化自动失效。
+  非 TBitmap 图元（PNG 对象、图标等）不做指纹，直接走未缓存路径。 }
+function TLWWriter.ImageFingerprint(B: TBitmap): string;
 var
+  x, y, stride, h: Integer;
+  p: PByte;
+  hash: QWord;
+begin
+  Result := '';
+  if (B = nil) or B.Empty then Exit;
+  try
+    stride := B.RawImage.Description.BytesPerLine;
+    h := B.RawImage.Description.Height;
+    p := B.RawImage.Data;
+    if (p = nil) or (stride <= 0) or (h <= 0) then Exit;
+    hash := QWord(14695981039346656037);
+    for y := 0 to h - 1 do
+    begin
+      p := B.RawImage.Data + PtrInt(y) * stride;
+      for x := 0 to stride - 1 do
+      begin
+        hash := hash xor p[x];
+        hash := hash * QWord(1099511628211);
+      end;
+    end;
+    Result := IntToStr(B.Width) + 'x' + IntToStr(B.Height) + ':' +
+      IntToHex(hash, 16);
+  except
+    Result := '';
+  end;
+end;
+
+{ 图元 -> PNG data URI。有缓存回调且图元是 TBitmap 时先查后填：
+  同一张图只在首次编码一次，后续每轮 BuildPayload 直接复用。 }
+function TLWWriter.ImageURI(AComp: TComponent; AGraphic: TGraphic): string;
+var
+  fp: string;
+  canCache: Boolean;
   png: TPortableNetworkGraphic;
   ms: TMemoryStream;
 begin
-  O.Add('src', '');
-  O.Add('stretch', AStretch);
-  O.Add('center', ACenter);
-  if (pic = nil) or (pic.Graphic = nil) then Exit;
+  Result := '';
+  if AGraphic = nil then Exit;
+  fp := '';
+  canCache := Assigned(FImgCacheGet) and Assigned(FImgCachePut) and
+    (AComp <> nil) and (AGraphic is TBitmap) and
+    (not TBitmap(AGraphic).Empty);
+  if canCache then
+  begin
+    fp := ImageFingerprint(TBitmap(AGraphic));
+    if (fp <> '') and FImgCacheGet(AComp, fp, Result) then Exit;
+  end;
   ms := TMemoryStream.Create;
   png := TPortableNetworkGraphic.Create;
   try
     try
-      png.Assign(pic.Graphic);
+      png.Assign(AGraphic);
       png.SaveToStream(ms);
       ms.Position := 0;
-      O.Delete('src');
-      O.Add('src', 'data:image/png;base64,' + Base64FromStream(ms));
+      Result := 'data:image/png;base64,' + Base64FromStream(ms);
     except
       { nogui 下某些图元无法导出，忽略即可，前端显示占位 }
+      Result := '';
     end;
   finally
     png.Free;
     ms.Free;
   end;
+  if canCache and (fp <> '') and (Result <> '') then
+    FImgCachePut(AComp, fp, Result);
+end;
+
+procedure TLWWriter.WritePicture(AComp: TComponent; pic: TPicture;
+  AStretch, ACenter: Boolean; O: TJSONObject);
+var
+  uri: string;
+begin
+  O.Add('src', '');
+  O.Add('stretch', AStretch);
+  O.Add('center', ACenter);
+  if (pic = nil) or (pic.Graphic = nil) then Exit;
+  uri := ImageURI(AComp, pic.Graphic);
+  if uri <> '' then
+  begin
+    O.Delete('src');
+    O.Add('src', uri);
+  end;
 end;
 
 procedure TLWWriter.WriteImage(C: TImage; O: TJSONObject);
 begin
-  WritePicture(C.Picture, C.Stretch, C.Center, O);
+  WritePicture(C, C.Picture, C.Stretch, C.Center, O);
 end;
 
 procedure TLWWriter.WriteGrid(G: TStringGrid; O: TJSONObject);
@@ -1027,45 +1111,55 @@ var
   col: TColumn;
   f: TField;
   cell: string;
+  res: TJSONArray;
 begin
-  Result := TJSONArray.Create;
+  { 审计 #2：逐格读 DisplayText / 取字段值都可能抛异常（getter 异常）。
+    先建临时数组、成功才交给 Result；异常时释放半成品，避免 row 泄漏
+    （调用方拿不到 Result，原本只能漏掉整行 JSON 对象树）。 }
   AVisible := (AFilter = '');
-  for i := 0 to G.Columns.Count - 1 do
-  begin
-    col := TColumn(G.Columns[i]);
-    if not col.Visible then Continue;
-    f := col.Field;
-    if f = nil then
+  res := TJSONArray.Create;
+  try
+    for i := 0 to G.Columns.Count - 1 do
     begin
-      JArrAddStr(Result, '');
-      Continue;
+      col := TColumn(G.Columns[i]);
+      if not col.Visible then Continue;
+      f := col.Field;
+      if f = nil then
+      begin
+        JArrAddStr(res, '');
+        Continue;
+      end;
+      case AEtv[i] of
+        3:
+          begin
+            { 日期列：固定发 ISO 'yyyy-mm-dd'，前端 date 输入直接吃；
+              显示层也统一成这个无歧义格式 }
+            if f.IsNull then
+              cell := ''
+            else
+              cell := FormatDateTime('yyyy-mm-dd', f.AsDateTime);
+          end;
+        4:
+          begin
+            { 布尔列：发 '1'/'0' 作为勾选框状态。不走 DisplayText ——
+              那可能是 True/False，也可能被业务改成"是/否"，前端没法当
+              布尔值用 }
+            if (not f.IsNull) and f.AsBoolean then
+              cell := '1'
+            else
+              cell := '0';
+          end;
+      else
+        cell := f.DisplayText;
+      end;
+      JArrAddStr(res, cell);
+      if (not AVisible) and (Pos(AFilter, LowerCase(cell)) > 0) then
+        AVisible := True;
     end;
-    case AEtv[i] of
-      3:
-        begin
-          { 日期列：固定发 ISO 'yyyy-mm-dd'，前端 date 输入直接吃；
-            显示层也统一成这个无歧义格式 }
-          if f.IsNull then
-            cell := ''
-          else
-            cell := FormatDateTime('yyyy-mm-dd', f.AsDateTime);
-        end;
-      4:
-        begin
-          { 布尔列：发 '1'/'0' 作为勾选框状态。不走 DisplayText ——
-            那可能是 True/False，也可能被业务改成"是/否"，前端没法当
-            布尔值用 }
-          if (not f.IsNull) and f.AsBoolean then
-            cell := '1'
-          else
-            cell := '0';
-        end;
-    else
-      cell := f.DisplayText;
-    end;
-    JArrAddStr(Result, cell);
-    if (not AVisible) and (Pos(AFilter, LowerCase(cell)) > 0) then
-      AVisible := True;
+    Result := res;
+  except
+    res.Free;
+    raise;
   end;
 end;
 
@@ -1375,7 +1469,14 @@ begin
   { 实测：TDataSet 处于 dsEdit/dsInsert 时移动游标会自动 Post。
     这里只是想"看一眼"数据，绝不能顺手把用户改了一半的记录提交掉，
     所以编辑态下干脆不输出行，浏览器沿用上一次拿到的数据 }
-  if ds.State <> dsBrowse then Exit;
+  if ds.State <> dsBrowse then
+  begin
+    { 审计 #10：编辑/插入态不输出行，但要补空 rows + stale 标记，
+      否则前端会沿用上一次的行数据（看起来像没变化） }
+    O.Add('rows', TJSONArray.Create);
+    O.Add('stale', True);
+    Exit;
+  end;
 
   { 树形网格：EhLib 的 DBGridEh 靠 MemTableEh.TreeList 在首列画树，
     这里用 key/parent 两列在序列化时算层级（运行时不需要 EhLib）。
@@ -1491,7 +1592,13 @@ begin
         ds.Next;
       end;
     except
-      { 遍历中途出错就返回已取到的部分，不影响其它控件序列化 }
+      { 遍历中途出错就返回已取到的部分，不影响其它控件序列化。
+        审计 #2：正在构造中的当前行也是半成品，必须一并释放。 }
+      if row <> nil then
+      begin
+        row.Free;
+        row := nil;
+      end;
     end;
   finally
     if GKindProfOn then
@@ -1623,6 +1730,18 @@ begin
       matchIdx := 0;
     O.Delete('recno');
     O.Add('recno', matchIdx);
+  end
+  else
+  begin
+    { 审计 #4：未分页 + 显示层过滤时，浏览器端行号是"过滤后的匹配序号"，
+      不能直接发数据集物理 RecNo（两者在过滤生效时对不上会选错行）。
+      统一用 curMatch：匹配序列中的 0 起下标 + 1；当前记录不在本次
+      已发行范围内（被截断/被过滤）则发 0 表示不选中。 }
+    O.Delete('recno');
+    if curMatch >= 0 then
+      O.Add('recno', curMatch + 1)
+    else
+      O.Add('recno', 0);
   end;
 
     if (lwg.SummaryType <> gsNone) and (lwg.SummaryField <> '') then
@@ -1685,9 +1804,12 @@ var
   bm: TBookmark;
   items, keys: TJSONArray;
   kf, lf: TField;
+  cnt: Integer;
+  trunc: Boolean;
 begin
   items := TJSONArray.Create;
   keys := TJSONArray.Create;
+  trunc := False;
   ds := nil;
   if AListSource <> nil then
     ds := AListSource.DataSet;
@@ -1700,8 +1822,16 @@ begin
     try
       try
         ds.First;
+        cnt := 0;
         while not ds.Eof do
         begin
+          { 审计 #7：Lookup 列表与网格统一行数上限，超出置 truncated 并截断，
+            避免百万行字典表把每轮 payload 撑爆 }
+          if cnt >= LW_MAX_GRID_ROWS then
+          begin
+            trunc := True;
+            Break;
+          end;
           if kf <> nil then
             keys.Add(kf.AsString)
           else
@@ -1710,6 +1840,7 @@ begin
             JArrAddStr(items, lf.DisplayText)
           else
             JArrAddStr(items, '');
+          Inc(cnt);
           ds.Next;
         end;
       except
@@ -1728,6 +1859,7 @@ begin
   end;
   O.Add('items', items);
   O.Add('keys', keys);
+  O.Add('truncated', trunc);
 end;
 
 { 当前选中的键：优先用绑定字段的值。
@@ -1864,7 +1996,8 @@ begin
 end;
 
 function TLWWriter.TreeNodeJson(T: TTreeView; N: TTreeNode;
-  ADbTree: TLWDBTreeView): TJSONObject;
+  ADbTree: TLWDBTreeView; var ABudget: Integer;
+  var ATruncated: Boolean): TJSONObject;
 var
   o: TJSONObject;
   arr, cols: TJSONArray;
@@ -1872,6 +2005,7 @@ var
   i, cnt: Integer;
 begin
   o := TJSONObject.Create;
+  Dec(ABudget);   { 本节点占一个预算；调用方保证进入时 ABudget > 0 }
   o.Add('text', N.Text);
   { 多列 TreeView：各列文本一起下发，前端 multi 布局取 cols[1..] 画后面的列
     （第 0 列直接用 text）。两种来源：
@@ -1900,7 +2034,14 @@ begin
   ch := N.GetFirstChild;
   while ch <> nil do
   begin
-    arr.Add(TreeNodeJson(T, ch, ADbTree));
+    { 审计 #7：树节点总量预算制（与网格共用 LW_MAX_GRID_ROWS），
+      预算耗尽即停并标 truncated，避免深/宽树递归无限扩张 }
+    if ABudget <= 0 then
+    begin
+      ATruncated := True;
+      Break;
+    end;
+    arr.Add(TreeNodeJson(T, ch, ADbTree, ABudget, ATruncated));
     ch := ch.GetNextSibling;
   end;
   o.Add('children', arr);
@@ -1911,8 +2052,9 @@ procedure TLWWriter.WriteTree(T: TTreeView; O: TJSONObject);
 var
   arr, cols: TJSONArray;
   n: TTreeNode;
-  i, cnt: Integer;
+  i, cnt, budget: Integer;
   dbTree: TLWDBTreeView;
+  trunc: Boolean;
 begin
   { 多列 TreeView：先下发列标题（vcols），前端据此渲染表头与多列行。
      原生 TTreeView 没有列属性，列标题由 lwtreecols 的登记表提供；
@@ -1939,13 +2081,21 @@ begin
   end;
 
   arr := TJSONArray.Create;
+  budget := LW_MAX_GRID_ROWS;
+  trunc := False;
   n := T.Items.GetFirstNode;
   while n <> nil do
   begin
-    arr.Add(TreeNodeJson(T, n, dbTree));
+    if budget <= 0 then
+    begin
+      trunc := True;
+      Break;
+    end;
+    arr.Add(TreeNodeJson(T, n, dbTree, budget, trunc));
     n := n.GetNextSibling;
   end;
   O.Add('nodes', arr);
+  O.Add('truncated', trunc);
   O.Add('rowselect', T.RowSelect);
   { LCL TTreeView 默认 bsSingle 有边框；不下发前端无从得知（坑 86） }
   O.Add('border', BorderStyleToStr(T.BorderStyle));
@@ -1954,7 +2104,7 @@ end;
 procedure TLWWriter.WriteListView(L: TListView; O: TJSONObject);
 var
   cols, rows, row: TJSONArray;
-  i, j: Integer;
+  i, j, n: Integer;
   it: TListItem;
 begin
   cols := TJSONArray.Create;
@@ -1963,7 +2113,10 @@ begin
   O.Add('cols', cols);
 
   rows := TJSONArray.Create;
-  for i := 0 to L.Items.Count - 1 do
+  { 审计 #7：ListView 行数上限与网格一致；超出部分不发并标 truncated }
+  n := L.Items.Count;
+  if n > LW_MAX_GRID_ROWS then n := LW_MAX_GRID_ROWS;
+  for i := 0 to n - 1 do
   begin
     it := L.Items[i];
     row := TJSONArray.Create;
@@ -1973,6 +2126,7 @@ begin
     rows.Add(row);
   end;
   O.Add('rows', rows);
+  O.Add('truncated', L.Items.Count > LW_MAX_GRID_ROWS);
   O.Add('viewstyle', Ord(L.ViewStyle));
 end;
 
@@ -2000,6 +2154,7 @@ var
   i, j: Integer;
   pvComp: TComponent;
   ke: PLWKindEntry;
+  s: string;
 begin
   { 第三方登记的回调优先：命中且带回调时，节点字段完全由业务侧写，
     不再走下面的内建分支（内建分支里的类型强转会不成立） }
@@ -2099,11 +2254,14 @@ begin
   end
   else if AKind = 'edit' then
   begin
-    O.Add('text', TEdit(C).Text);
-    O.Add('readonly', TEdit(C).ReadOnly);
-    O.Add('password', TEdit(C).PasswordChar <> #0);
-    O.Add('maxlength', TEdit(C).MaxLength);
-    O.Add('alignment', Ord(TEdit(C).Alignment));
+    { 用 TCustomEdit 而非 TEdit：TLabeledEdit / TEdit 的派生类都会落到
+      'edit' 这个 kind，硬转 TEdit 在 TLabeledEdit 上会越界读字段而崩。
+      Text/ReadOnly/PasswordChar/MaxLength/Alignment 都定义在 TCustomEdit。 }
+    O.Add('text', TCustomEdit(C).Text);
+    O.Add('readonly', TCustomEdit(C).ReadOnly);
+    O.Add('password', TCustomEdit(C).PasswordChar <> #0);
+    O.Add('maxlength', TCustomEdit(C).MaxLength);
+    O.Add('alignment', Ord(TCustomEdit(C).Alignment));
   end
   else if AKind = 'maskedit' then
   begin
@@ -2227,7 +2385,7 @@ begin
   else if AKind = 'dbimage' then
   begin
     WriteDBField(C, O);
-    WritePicture(TDBImage(C).Picture, TDBImage(C).Stretch, TDBImage(C).Center, O);
+    WritePicture(C, TDBImage(C).Picture, TDBImage(C).Stretch, TDBImage(C).Center, O);
   end
   else if AKind = 'dblookuplist' then
   begin
@@ -2531,7 +2689,10 @@ begin
       bevel/border 与 panel 同语义：LCL 的 BevelOuter 默认 bvRaised，
       浏览器端据此画 1px 边（BevelOuter=bvNone + BorderStyle=bsNone
       才是真正无边框） }
-    O.Add('html', TLWHTMLFrame(C).HTML.Text);
+    s := TLWHTMLFrame(C).HTML.Text;
+    if Assigned(LWHTMLFrameSanitize) then
+      s := LWHTMLFrameSanitize(s);
+    O.Add('html', s);
     O.Add('bevel', Ord(TCustomPanel(C).BevelOuter));
     O.Add('border', BorderStyleToStr(TCustomPanel(C).BorderStyle));
   end
@@ -2583,7 +2744,7 @@ begin
       b.Add('name', TLWSeriesItem(TLWChart(C).Series.Items[i]).Name);
       vals := TJSONArray.Create;
       for j := 0 to TLWSeriesItem(TLWChart(C).Series.Items[i]).Values.Count - 1 do
-        vals.Add(StrToFloatDef(Trim(TLWSeriesItem(TLWChart(C).Series.Items[i]).Values[j]), 0));
+        vals.Add(StrToFloatDef(Trim(TLWSeriesItem(TLWChart(C).Series.Items[i]).Values[j]), 0, LWInvariantFormatSettings));
       b.Add('values', vals);
       items.Add(b);
     end;
@@ -2621,12 +2782,18 @@ var
   arr: TJSONArray;
   i: Integer;
   c: TControl;
+  snap: array of TControl;
 begin
   arr := TJSONArray.Create;
-  { Controls[] 的顺序就是 z 顺序，后加的盖在前面，直接沿用 }
-  for i := 0 to WC.ControlCount - 1 do
+  { 审计 #1：先拍 Controls 快照再序列化——序列化期间业务回调可能动态
+    增删控件，直接按活列表遍历会漏项/越界。
+    Controls[] 的顺序就是 z 顺序，后加的盖在前面，直接沿用 }
+  SetLength(snap, WC.ControlCount);
+  for i := 0 to High(snap) do
+    snap[i] := WC.Controls[i];
+  for i := 0 to High(snap) do
   begin
-    c := WC.Controls[i];
+    c := snap[i];
     if c = nil then Continue;
     if c is TCustomForm then Continue;
     { TStringGrid / TListView 之类的控件会在内部造一个不可见的单元格编辑器，
@@ -2703,29 +2870,11 @@ begin
   Result := arr;
 end;
 
-function TLWWriter.BitmapDataURI(B: TBitmap): string;
-var
-  png: TPortableNetworkGraphic;
-  ms: TMemoryStream;
+function TLWWriter.BitmapDataURI(AComp: TComponent; B: TBitmap): string;
 begin
   Result := '';
   if (B = nil) or B.Empty then Exit;
-  ms := TMemoryStream.Create;
-  png := TPortableNetworkGraphic.Create;
-  try
-    try
-      png.Assign(B);
-      png.SaveToStream(ms);
-      ms.Position := 0;
-      Result := 'data:image/png;base64,' + Base64FromStream(ms);
-    except
-      { nogui 下个别图元导不出，给空图标即可，不影响菜单结构 }
-      Result := '';
-    end;
-  finally
-    png.Free;
-    ms.Free;
-  end;
+  Result := ImageURI(AComp, B);
 end;
 
 function TLWWriter.WriteSideItems(MI: TMenuItem): TJSONArray;
@@ -2758,7 +2907,7 @@ begin
     uri := '';
     try
       if it.HasBitmap then
-        uri := BitmapDataURI(it.Bitmap);
+        uri := BitmapDataURI(it, it.Bitmap);
     except
       uri := '';
     end;
@@ -2799,6 +2948,7 @@ var
   arr: TJSONArray;
   sb: TStatusBar;
   bs: string;
+  snap: array of TControl;
 begin
   o := TJSONObject.Create;
   o.Add('id', NodeId(AForm));
@@ -2837,7 +2987,14 @@ begin
   { 浏览器端配色：auto / light / dark（Alpine 渲染层认这个键；
     Ext 渲染层忽略）。前端只把它当"没选过时的默认值" }
   if AForm is TLWForm then
+  begin
     o.Add('theme', LWThemeToStr(TLWForm(AForm).LWTheme));
+    { 平面模式由服务端窗体属性声明，优先于模板里的 lw-tpl-mode 标记。
+      仅 True 时输出：False/旧窗体不发这个键，浏览器端继续走模板标记回退，
+      老应用无需任何改动。 }
+    if TLWForm(AForm).FlatMode then
+      o.Add('flat', True);
+  end;
   o.Add('font', FontToJSON(AForm.Font));
 
   case AForm.BorderStyle of
@@ -2883,9 +3040,13 @@ begin
     o.Add('status', TJSONArray.Create);
 
   arr := TJSONArray.Create;
-  for i := 0 to AForm.ControlCount - 1 do
+  { 审计 #1：同 WriteChildren，先拍快照再遍历 }
+  SetLength(snap, AForm.ControlCount);
+  for i := 0 to High(snap) do
+    snap[i] := AForm.Controls[i];
+  for i := 0 to High(snap) do
   begin
-    c := AForm.Controls[i];
+    c := snap[i];
     if c = nil then Continue;
     if c is TStatusBar then Continue;
     if IsInternalControl(c) then Continue;

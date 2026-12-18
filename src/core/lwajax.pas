@@ -37,7 +37,7 @@ unit lwajax;
 interface
 
 uses
-  Classes, SysUtils, fpjson, jsonparser, lwbase;
+  Classes, SysUtils, SyncObjs, fpjson, jsonparser, lwbase;
 
 type
   TLWAjaxContext = class
@@ -91,10 +91,18 @@ type
 procedure LWRegisterAjax(const AName: string; AHandler: TLWAjaxHandler);
 function LWLookupAjax(const AName: string; out AHandler: TLWAjaxHandler): Boolean;
 function LWAjaxNames: string;
+{ JSON 字符串转义（返回带引号的字面量）。导出供 lwhttp 等复用，
+  避免到处 new TJSONString(...).AsJSON 却忘了 Free（审计 3.9）。 }
+function LWJsonEsc(const S: string): string;
 
 implementation
 
 var
+  { 注册表在 Web 服务的多条请求线程间共享：注册通常在启动期发生，
+    但查询（LWLookupAjax / LWAjaxNames）发生在每个请求线程，业务也能在
+    运行期热注册端点。无锁时，一个线程 SetLength 扩容 GHandlers 的同时
+    另一个线程按旧下标读，会取到悬垂方法指针而崩溃。 }
+  GLock: TCriticalSection = nil;
   GNames: TStringList = nil;   { 注册顺序 }
   GHandlers: array of TLWAjaxHandler;
 
@@ -110,7 +118,6 @@ var
   n: string;
   i: Integer;
 begin
-  EnsureAjax;
   n := Trim(AName);
   while (n <> '') and (n[1] = '/') do
     Delete(n, 1, 1);
@@ -118,37 +125,53 @@ begin
     Delete(n, Length(n), 1);
   if n = '' then
     raise Exception.Create('LWRegisterAjax: 端点名不能为空');
-  i := GNames.IndexOf(n);
-  if i < 0 then
-  begin
-    GNames.Add(n);
-    SetLength(GHandlers, GNames.Count);
-    GHandlers[GNames.Count - 1] := AHandler;
-  end
-  else
-    GHandlers[i] := AHandler;   { 重名覆盖：便于热改 }
+  GLock.Enter;
+  try
+    EnsureAjax;
+    i := GNames.IndexOf(n);
+    if i < 0 then
+    begin
+      GNames.Add(n);
+      SetLength(GHandlers, GNames.Count);
+      GHandlers[GNames.Count - 1] := AHandler;
+    end
+    else
+      GHandlers[i] := AHandler;   { 重名覆盖：便于热改 }
+  finally
+    GLock.Leave;
+  end;
 end;
 
 function LWLookupAjax(const AName: string; out AHandler: TLWAjaxHandler): Boolean;
 var
   i: Integer;
 begin
-  EnsureAjax;
   Result := False;
   AHandler := nil;
-  i := GNames.IndexOf(AName);
-  if (i >= 0) and (i < Length(GHandlers)) then
-  begin
-    AHandler := GHandlers[i];
-    Result := Assigned(AHandler);
+  GLock.Enter;
+  try
+    EnsureAjax;
+    i := GNames.IndexOf(AName);
+    if (i >= 0) and (i < Length(GHandlers)) then
+    begin
+      AHandler := GHandlers[i];
+      Result := Assigned(AHandler);
+    end;
+  finally
+    GLock.Leave;
   end;
 end;
 
 function LWAjaxNames: string;
 begin
-  EnsureAjax;
-  Result := StringReplace(GNames.Text, LineEnding, ', ', [rfReplaceAll]);
-  Result := Trim(Result);
+  GLock.Enter;
+  try
+    EnsureAjax;
+    Result := StringReplace(GNames.Text, LineEnding, ', ', [rfReplaceAll]);
+    Result := Trim(Result);
+  finally
+    GLock.Leave;
+  end;
 end;
 
 { ---------------- TLWAjaxContext ---------------- }
@@ -339,10 +362,12 @@ begin
 end;
 
 initialization
+  GLock := TCriticalSection.Create;   { 预创建，避免首次并发注册/查询竞态 }
   GNames := nil;
   SetLength(GHandlers, 0);
 
 finalization
   FreeAndNil(GNames);
+  FreeAndNil(GLock);
 
 end.

@@ -89,7 +89,9 @@ type
     function ColumnText(ACol: TLWReportColumn): string;
     function ColumnNumber(ACol: TLWReportColumn): Double;
     function IsNumericColumn(ACol: TLWReportColumn): Boolean;
-    function SummaryRow: TLWStringArray;
+    { 用已累计的各列和与行数直接格式化汇总文本，不再二次遍历数据集 }
+    function SummaryFormat(ACount: Integer;
+      const ASums: array of Double): TLWStringArray;
     function BuildHTMLHead: string;
     function BuildCSV: string;
     function BuildXLSXSheet: string;
@@ -153,13 +155,43 @@ begin
   Result := StringReplace(Result, #0, '', [rfReplaceAll]);
 end;
 
-function CsvEsc(const S: string): string;
+{ 纯数值判定：可选正负号 + 数字/小数点/千分位逗号，且至少一位数字。
+  仅用于区分 "-123.45" 这种负数（不得加单引号破坏数值）与 "-cmd" 这类公式前缀。 }
+function CsvIsPlainNumber(const S: string): Boolean;
+var
+  i, n, digits: Integer;
 begin
-  if (Pos('"', S) > 0) or (Pos(',', S) > 0) or (Pos(#13, S) > 0) or
-     (Pos(#10, S) > 0) or (Pos(';', S) > 0) then
-    Result := '"' + StringReplace(S, '"', '""', [rfReplaceAll]) + '"'
+  Result := False;
+  n := Length(S);
+  if n = 0 then Exit;
+  i := 1;
+  if (S[1] = '+') or (S[1] = '-') then i := 2;
+  digits := 0;
+  while i <= n do
+  begin
+    if (S[i] >= '0') and (S[i] <= '9') then Inc(digits)
+    else if not (S[i] in ['.', ',']) then Exit;
+    Inc(i);
+  end;
+  Result := digits > 0;
+end;
+
+function CsvEsc(const S: string): string;
+var
+  v: string;
+begin
+  v := S;
+  { 安全审计：CSV 公式注入。单元格以 = + - @ 或制表符/换行开头时，
+    Excel/WPS 打开会当公式求值（=CMD|... 可触发外部命令）；前置单引号
+    使其按纯文本处理。纯数值（如 -123.45）保持原样，避免破坏数字列。 }
+  if (v <> '') and (v[1] in ['=', '+', '-', '@', #9, #10, #13]) and
+     not CsvIsPlainNumber(v) then
+    v := '''' + v;
+  if (Pos('"', v) > 0) or (Pos(',', v) > 0) or (Pos(#13, v) > 0) or
+     (Pos(#10, v) > 0) or (Pos(';', v) > 0) then
+    Result := '"' + StringReplace(v, '"', '""', [rfReplaceAll]) + '"'
   else
-    Result := S;
+    Result := v;
 end;
 
 function LWWriteTextFile(const AFileName, AContent: string): Boolean;
@@ -375,59 +407,37 @@ begin
   Result := f.AsFloat;
 end;
 
-{ 汇总行：只有显式标了 rsSum/rsAvg/rsCount 的列才有值，
-  第一列没有汇总时由渲染层写成"合计"两个字 }
-function TLWReport.SummaryRow: TLWStringArray;
+{ 汇总文本格式化：只有显式标了 rsSum/rsAvg/rsCount 的列才有值，
+  第一列没有汇总时由渲染层写成"合计"两个字。纯函数，不再读数据集。 }
+function TLWReport.SummaryFormat(ACount: Integer;
+  const ASums: array of Double): TLWStringArray;
 var
-  i, cnt: Integer;
-  sums: array of Double;
-  g: TLWCursorGuard;
+  i: Integer;
+  v: Double;
 begin
-  { 动态数组结果显式清零：FPC 会对"托管类型结果变量未初始化"给 5093
-    提示（实际会自动置 nil，但显式写出来既消警又表明意图） }
   Result := nil;
   SetLength(Result, FColumns.Count);
-  SetLength(sums, FColumns.Count);
   for i := 0 to FColumns.Count - 1 do
   begin
     Result[i] := '';
-    sums[i] := 0;
-  end;
-  if (FDataSet = nil) or (not FDataSet.Active) then Exit;
-
-  cnt := 0;
-  g := TLWCursorGuard.Create(FDataSet);
-  try
-    while not FDataSet.Eof do
-    begin
-      Inc(cnt);
-      for i := 0 to FColumns.Count - 1 do
-        if FColumns[i].Summary in [rsSum, rsAvg] then
-          sums[i] := sums[i] + ColumnNumber(FColumns[i]);
-      FDataSet.Next;
-    end;
-  finally
-    g.Free;
-  end;
-
-  for i := 0 to FColumns.Count - 1 do
-  begin
+    v := 0;
+    if i <= High(ASums) then v := ASums[i];
     case FColumns[i].Summary of
       rsSum:
         if FColumns[i].Mask <> '' then
-          Result[i] := FormatFloat(FColumns[i].Mask, sums[i])
+          Result[i] := FormatFloat(FColumns[i].Mask, v)
         else
-          Result[i] := FormatFloat('#,##0.00', sums[i]);
+          Result[i] := FormatFloat('#,##0.00', v);
       rsAvg:
         begin
-          if cnt > 0 then sums[i] := sums[i] / cnt;
+          if ACount > 0 then v := v / ACount;
           if FColumns[i].Mask <> '' then
-            Result[i] := FormatFloat(FColumns[i].Mask, sums[i])
+            Result[i] := FormatFloat(FColumns[i].Mask, v)
           else
-            Result[i] := FormatFloat('#,##0.00', sums[i]);
+            Result[i] := FormatFloat('#,##0.00', v);
         end;
       rsCount:
-        Result[i] := IntToStr(cnt);
+        Result[i] := IntToStr(ACount);
     end;
   end;
 end;
@@ -535,8 +545,9 @@ end;
 function TLWReport.RenderHTML: string;
 var
   sl: TStringList;
-  i: Integer;
+  i, cnt: Integer;
   sums: array of string;
+  acc: array of Double;
   tdCls: string;
   g: TLWCursorGuard;
 begin
@@ -544,10 +555,15 @@ begin
   try
     sl.Text := BuildHTMLHead;
 
+    SetLength(acc, FColumns.Count);
+    for i := 0 to FColumns.Count - 1 do
+      acc[i] := 0;
+    cnt := 0;
     g := TLWCursorGuard.Create(FDataSet);
     try
       while (FDataSet <> nil) and (not FDataSet.Eof) do
       begin
+        Inc(cnt);
         sl.Add('<tr>');
         for i := 0 to FColumns.Count - 1 do
         begin
@@ -558,6 +574,9 @@ begin
             tdCls := '';
           end;
           sl.Add('<td' + tdCls + '>' + HtmlEsc(ColumnText(FColumns[i])) + '</td>');
+          { 与数据行同一遍累计汇总列，避免导出后再整表扫一次 }
+          if FShowSummary and (FColumns[i].Summary in [rsSum, rsAvg]) then
+            acc[i] := acc[i] + ColumnNumber(FColumns[i]);
         end;
         sl.Add('</tr>');
         FDataSet.Next;
@@ -569,7 +588,7 @@ begin
     sl.Add('</tbody>');
     if FShowSummary and (FColumns.Count > 0) then
     begin
-      sums := SummaryRow;
+      sums := SummaryFormat(cnt, acc);
       sl.Add('<tfoot><tr>');
       for i := 0 to FColumns.Count - 1 do
       begin
@@ -614,9 +633,10 @@ end;
 function TLWReport.BuildCSV: string;
 var
   sl: TStringList;
-  i: Integer;
+  i, cnt: Integer;
   line: string;
   sums: array of string;
+  acc: array of Double;
   g: TLWCursorGuard;
 begin
   sl := TStringList.Create;
@@ -638,15 +658,23 @@ begin
     end;
     sl.Add(line);
 
+    SetLength(acc, FColumns.Count);
+    for i := 0 to FColumns.Count - 1 do
+      acc[i] := 0;
+    cnt := 0;
     g := TLWCursorGuard.Create(FDataSet);
     try
       while (FDataSet <> nil) and (not FDataSet.Eof) do
       begin
+        Inc(cnt);
         line := '';
         for i := 0 to FColumns.Count - 1 do
         begin
           if i > 0 then line := line + ',';
           line := line + CsvEsc(ColumnText(FColumns[i]));
+          { 与数据行同一遍累计汇总列，避免导出后再整表扫一次 }
+          if FShowSummary and (FColumns[i].Summary in [rsSum, rsAvg]) then
+            acc[i] := acc[i] + ColumnNumber(FColumns[i]);
         end;
         sl.Add(line);
         FDataSet.Next;
@@ -657,7 +685,7 @@ begin
 
     if FShowSummary and (FColumns.Count > 0) then
     begin
-      sums := SummaryRow;
+      sums := SummaryFormat(cnt, acc);
       line := '合计';
       for i := 0 to FColumns.Count - 1 do
       begin
@@ -705,9 +733,10 @@ end;
 function TLWReport.BuildXLSXSheet: string;
 var
   sl: TStringList;
-  i, r: Integer;
+  i, r, cnt: Integer;
   line, cellRef: string;
   sums: array of string;
+  acc: array of Double;
   totalMM, w: Double;
   g: TLWCursorGuard;
   numCols: array of Boolean;
@@ -715,6 +744,10 @@ begin
   SetLength(numCols, FColumns.Count);
   for i := 0 to FColumns.Count - 1 do
     numCols[i] := IsNumericColumn(FColumns[i]);
+  SetLength(acc, FColumns.Count);
+  for i := 0 to FColumns.Count - 1 do
+    acc[i] := 0;
+  cnt := 0;
 
   totalMM := 0;
   for i := 0 to FColumns.Count - 1 do
@@ -775,6 +808,7 @@ begin
       while (FDataSet <> nil) and (not FDataSet.Eof) do
       begin
         Inc(r);
+        Inc(cnt);
         sl.Add('<row r="' + IntToStr(r) + '">');
         for i := 0 to FColumns.Count - 1 do
         begin
@@ -786,6 +820,9 @@ begin
           else
             sl.Add('<c r="' + cellRef + '" t="inlineStr"><is><t>' +
               XmlEsc(ColumnText(FColumns[i])) + '</t></is></c>');
+          { 与数据行同一遍累计汇总列，避免导出后再整表扫一次 }
+          if FShowSummary and (FColumns[i].Summary in [rsSum, rsAvg]) then
+            acc[i] := acc[i] + ColumnNumber(FColumns[i]);
         end;
         sl.Add('</row>');
         FDataSet.Next;
@@ -798,7 +835,7 @@ begin
     if FShowSummary and (FColumns.Count > 0) then
     begin
       Inc(r);
-      sums := SummaryRow;
+      sums := SummaryFormat(cnt, acc);
       sl.Add('<row r="' + IntToStr(r) + '">');
       for i := 0 to FColumns.Count - 1 do
       begin

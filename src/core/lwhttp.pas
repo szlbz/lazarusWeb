@@ -84,6 +84,17 @@ type
       不配置时行为与以前完全一致。SecureLogin 模式下浏览器上报的是摘要
       而非原文，此时跳过该校验（见 lwlogin.TryLogin）。 }
     ComplexPassword: Boolean;
+    { 是否允许"未挂 OnLogin 时用演示账号 admin/admin 登录"（安全审计 3.1a）。
+      默认 True 保持既有演示/工程可用；生产部署应设为 False —— 设为 False
+      后未挂 OnLogin 的登录窗一律认证失败，彻底去掉后门账号。
+      ini 键：allowdemologin=0，命令行：--no-default-login。 }
+    AllowDemoDefaultLogin: Boolean;
+    { 请求体上限（字节）：审计 3.10，防止超大 POST 把内存吃光。
+      默认 16MB；ini 键 maxbody，命令行 --maxbody=N；<=0 表示不限。 }
+    MaxBody: Int64;
+    { 进程级并发请求上限（审计 M6）：--maxconn=N / ini maxconn。默认 512；
+      <=0 表示不限。超限直接 503，避免连接/线程无限增长耗尽内存 }
+    MaxConn: Integer;
     { /lw/ajax/* 回 Access-Control-Allow-Origin: *（给第三方站点直接调）}
     AjaxCORS: Boolean;
     { 部署在 nginx / Caddy 反代后面：客户端 IP 取 X-Forwarded-For 的第一段 }
@@ -248,6 +259,8 @@ type
     procedure ApiCaptcha(var ARequest: TFPHTTPConnectionRequest; var AResponse: TFPHTTPConnectionResponse);
     { 跨页签会话共享：新页签挂到已有 sid 上（不新建会话）}
     procedure ApiAttach(var ARequest: TFPHTTPConnectionRequest; var AResponse: TFPHTTPConnectionResponse);
+    { 页签离开（pagehide sendBeacon）：从会话摘除该页签，多页签判定回落 }
+    procedure ApiDetach(var ARequest: TFPHTTPConnectionRequest; var AResponse: TFPHTTPConnectionResponse);
     { 会话标识（?sid= 或 X-LW-Sid 头）；找不到返回 '' }
     function RequestSid(var ARequest: TFPHTTPConnectionRequest): string;
     { 客户端 IP（反代后面取 X-Forwarded-For） }
@@ -300,7 +313,6 @@ type
         AOwnSocket=False。 }
     procedure WSRun(ASock: TSocketStream; aRequest: TFPHTTPConnectionRequest;
       AOwnSocket: Boolean);
-    procedure WSPushCommand(ASession: TObject; const AJSON: string);
     { fphttpserver 的请求级异常回调。只做一件事：把"客户端提前断开"
       这类读/写失败记一行日志 —— 它们已经被 fcl-web 捕获、连接被断开，
       服务器照常服务，但 IDE 调试器会在 raise 处停下来弹框，看起来像
@@ -455,9 +467,12 @@ end;
 var
   GWSLock: TRTLCriticalSection;
   GWSSocks: TList = nil;
+  GWSActive: LongInt = 0;   { M5：正在运行的 WS 升级线程数，Stop 有界等待 }
+  GActiveConns: LongInt = 0; { M6：正在处理的请求数（进程级并发上限） }
 
 procedure LWWSRegister(ASock: TSocketStream);
 begin
+  InterLockedIncrement(GWSActive);
   if GWSSocks = nil then Exit;
   EnterCriticalSection(GWSLock);
   try
@@ -470,6 +485,7 @@ end;
 
 procedure LWWSUnregister(ASock: TSocketStream);
 begin
+  InterLockedDecrement(GWSActive);
   if GWSSocks = nil then Exit;
   EnterCriticalSection(GWSLock);
   try
@@ -577,6 +593,28 @@ end;
 
 { 主题名等只进 HTML 属性/URL 的入口参数用的严格标识符白名单。
   只允许 [A-Za-z0-9_]，长度 <= 64 —— 足以覆盖 classic/crisp 等主题名。 }
+{ 页面标题写入 <title>：配置里的站点名按 HTML 文本转义，防止标题夹带标签/脚本。 }
+function LWTitleHtml(const S: string): string;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    case c of
+      '&': Result := Result + '&amp;';
+      '<': Result := Result + '&lt;';
+      '>': Result := Result + '&gt;';
+      '"': Result := Result + '&quot;';
+      '''': Result := Result + '&#39;';
+    else
+      Result := Result + c;
+    end;
+  end;
+end;
+
 function LWIsSafeToken(const S: string): Boolean;
 var
   i: Integer;
@@ -651,28 +689,6 @@ begin
     FindClose(sr);
   end;
   if found <> 1 then Result := '';
-end;
-
-function MimeOf(const AFile: string): string;
-var
-  e: string;
-begin
-  e := LowerCase(ExtractFileExt(AFile));
-  if e = '.js' then Result := 'application/javascript'
-  else if e = '.css' then Result := 'text/css'
-  else if e = '.html' then Result := 'text/html'
-  else if e = '.png' then Result := 'image/png'
-  else if e = '.gif' then Result := 'image/gif'
-  else if e = '.jpg' then Result := 'image/jpeg'
-  else if e = '.svg' then Result := 'image/svg+xml'
-  else if e = '.woff' then Result := 'font/woff'
-  else if e = '.woff2' then Result := 'font/woff2'
-  else if e = '.ttf' then Result := 'font/ttf'
-  else if e = '.eot' then Result := 'application/vnd.ms-fontobject'
-  else if e = '.json' then Result := 'application/json'
-  else if e = '.ico' then Result := 'image/x-icon'
-  else
-    Result := 'application/octet-stream';
 end;
 
 { 出站指令 -> 是否需要在同一响应里附带最新组件树。
@@ -902,6 +918,8 @@ begin
       if FStore.Sweep(FMinutes) > 0 then
         LWLog('[lw] idle sessions swept');
     except
+      on E: Exception do   { 低危：不再静默吞异常 }
+        LWLog('[lw] sweeper 异常: ' + E.ClassName + ': ' + E.Message);
     end;
   end;
 end;
@@ -1259,6 +1277,9 @@ begin
        不叫醒的话下面释放 HTTP 服务器会一直等这些连接线程收工，
        关窗就变成"等半天"。 }
   LWSetServerStopping(True);
+  { 审计：叫醒所有会话挂起的轮询等待，避免 Store.Destroy 时还有请求线程
+    握着会话引用（UAF 防护由 WaitAllIdle 兜底，这里让它们尽快退出） }
+  if FStore <> nil then FStore.PrepareShutdown;
   LWStopTrace('Stop ① 长轮询已置退出标志');
 
   { ② 清扫线程：切片 250ms，最多耽误 250ms }
@@ -1285,6 +1306,16 @@ begin
          的节奏空等一秒多才轮到 CloseSockets —— 关窗白白慢一拍 }
     FHTTP.AbortConnections;
     LWStopTrace('Stop ④ 残留连接已断开');
+    { M5：等 WS 升级线程收工（有界 3 秒），避免随后释放 FHTTP/会话时
+      WS 线程还在读会话或写 socket }
+    i := 0;
+    while (GWSActive > 0) and (i < 60) do
+    begin
+      Sleep(50);
+      Inc(i);
+    end;
+    if GWSActive > 0 then
+      LWLog('[warn] Stop: 仍有 ' + IntToStr(GWSActive) + ' 条 WS 线程未退出');
     { ⑤ 等 Start 真的返回再释放。少了这一步，accept 线程可能在
          FHTTP 已经被释放之后才回到循环里，踩空指针抛 Access violation }
     if FStartCalled and (not FRunFinished) then
@@ -1361,7 +1392,7 @@ begin
   end;
   AResponse.Code := 200;
   AResponse.CodeText := 'OK';
-  AResponse.ContentType := MimeOf(AFullPath);
+  AResponse.ContentType := LWMimeOf(AFullPath);
   { lw.js/lw.css 是浏览器端运行时，改动频繁 —— 禁止缓存，避免用户
     浏览器拿着旧版运行时对不上服务端（表现为按钮点了没反应、新控件
     渲染成占位框等"时灵时不灵"的怪象） }
@@ -1431,7 +1462,7 @@ begin
   Result := '<!DOCTYPE html>';
   Result := Result + LineEnding + '<html lang="' + LWLangGet + '"><head><meta charset="utf-8">';
   Result := Result + LineEnding + '<meta name="viewport" content="width=device-width, initial-scale=1">';
-  Result := Result + LineEnding + '<title>' + FCfg.Title + '</title>';
+  Result := Result + LineEnding + '<title>' + LWTitleHtml(FCfg.Title) + '</title>';
   { ABase：外壳资源的前缀。直接访问为 '/'（与旧行为逐字节一致）；
     经 lwroute 代理时为 /p/<插件名>/（X-Forwarded-Prefix），
     资源 URL 落在代理前缀下再被剥前缀转发回本进程 }
@@ -1490,7 +1521,7 @@ begin
   s := '<!DOCTYPE html>';
   s := s + LineEnding + '<html lang="' + lang + '"><head><meta charset="utf-8">';
   s := s + LineEnding + '<meta name="viewport" content="width=device-width, initial-scale=1">';
-  s := s + LineEnding + '<title>' + FCfg.Title + '</title>';
+  s := s + LineEnding + '<title>' + LWTitleHtml(FCfg.Title) + '</title>';
   s := s + LineEnding + '<link rel="icon" href="' + ABase + 'favicon.ico" type="image/x-icon">';
   s := s + LWPWAHeadHtml(ABase);
   s := s + LineEnding + '<link rel="stylesheet" href="' + ABase + 'lw/lw.css?v=' + LW_VERSION + '">';
@@ -1695,6 +1726,13 @@ begin
   Result := nil;
   s := ARequest.Content;
   if Trim(s) = '' then Exit;
+  { chunked 请求没有 Content-Length，入口预检挡不住；读进内存后兜底检查 }
+  if (FCfg.MaxBody > 0) and (Length(s) > FCfg.MaxBody) then
+  begin
+    LWLogFmt('[lw] 请求体超限（读后）: length=%d max=%d',
+      [Length(s), FCfg.MaxBody]);
+    raise Exception.Create('request body too large');
+  end;
   try
     d := GetJSON(s);
   except
@@ -1710,16 +1748,22 @@ procedure TLWServer.ApiSession(var ARequest: TFPHTTPConnectionRequest;
   var AResponse: TFPHTTPConnectionResponse);
 var
   body: TJSONObject;
-  fname: string;
+  fname, tab, pg: string;
   f: TCustomForm;
   s: TLWSession;
   payload: TJSONObject;
 begin
   f := nil;
+  tab := '';
+  pg := '';
   body := ParseBody(ARequest);
   try
     if body <> nil then
-      fname := JGetStr(body, 'form', FCfg.DefaultForm)
+    begin
+      fname := JGetStr(body, 'form', FCfg.DefaultForm);
+      tab := JGetStr(body, 'tab');
+      pg := JGetStr(body, 'pg');
+    end
     else
       fname := FCfg.DefaultForm;
   finally
@@ -1744,7 +1788,19 @@ begin
     Exit;
   end;
 
-  s := FStore.NewSession(f, ClientIP(ARequest));
+  try
+    s := FStore.NewSession(f, ClientIP(ARequest));
+  except
+    on E: Exception do
+    begin
+      { 低危：工厂窗体还没交给会话，建会话失败时必须自己释放，避免泄漏 }
+      f.Free;
+      LWLog('[lw] NewSession 失败: ' + E.ClassName + ': ' + E.Message);
+      Reply('{"ok":false,"err":"internal server error"}',
+        'application/json; charset=utf-8', 500, AResponse);
+      Exit;
+    end;
+  end;
   { 语言跟着会话走：本请求的 ?lwlang= / Cookie 已经决定了语言（HandleRequest
     设进线程本地），这里落到会话变量上，之后的事件/推送/长轮询都用同一语言 }
   s.SessionSetVar(LW_SESSION_LANG, LWLangGet);
@@ -1752,7 +1808,18 @@ begin
   s.LoginForm := f;
   if FCfg.Verbose then
     LWLog(Format('[lw] %s session %s form=%s', [FormatDateTime('hh:nn:ss', Now), s.Sid, fname]));
-  s.AttachTab;
+  s.AttachTab(tab, pg);
+  { M7：会话标识写入 HttpOnly Cookie（SameSite=Strict），后续请求优先从 Cookie 取，
+    不再依赖 URL 查询串（防 XSS 偷读与 Referer/代理日志泄露）；
+    ?sid= 仍作为兼容通道保留 }
+  with AResponse.Cookies.Add do
+  begin
+    Name := 'lw_sid';
+    Value := s.Sid;
+    Path := '/';
+    HttpOnly := True;
+    SameSite := ssStrict;
+  end;
   payload := s.BuildPayload;
   try
     payload.Add('seq', s.Seq);
@@ -1771,7 +1838,7 @@ var
   dlg: string;
   d: TJSONData;
 begin
-  sid := QueryP(ARequest, 'sid', '');
+  sid := RequestSid(ARequest);
   s := FStore.Find(sid);
   if s = nil then
   begin
@@ -1782,7 +1849,8 @@ begin
   end;
   try
     s.Touch;
-    s.AttachTab;
+    { 审计：按页签标识登记（同一页签刷新重复 attach 不重复计数） }
+    s.AttachTab(QueryP(ARequest, 'tab', ''), QueryP(ARequest, 'pg', ''));
     payload := s.BuildPayload;
     try
       payload.Add('attached', True);
@@ -1808,13 +1876,30 @@ begin
   end;
 end;
 
+{ 页签离开（pagehide 时 sendBeacon）：把该页签从会话的挂接集合里摘掉，
+  多页签判定随之回落。会话本身不动 —— 刷新后同一页签会重新 attach。 }
+procedure TLWServer.ApiDetach(var ARequest: TFPHTTPConnectionRequest;
+  var AResponse: TFPHTTPConnectionResponse);
+var
+  s: TLWSession;
+begin
+  s := FStore.Find(RequestSid(ARequest));
+  if s <> nil then
+    try
+      s.DetachTab(QueryP(ARequest, 'tab', ''), QueryP(ARequest, 'pg', ''));
+    finally
+      FStore.Release(s);
+    end;
+  Reply('{"ok":true}', 'application/json; charset=utf-8', 200, AResponse);
+end;
+
 procedure TLWServer.ApiTree(var ARequest: TFPHTTPConnectionRequest;
   var AResponse: TFPHTTPConnectionResponse);
 var
   s: TLWSession;
   payload: TJSONObject;
 begin
-  s := FStore.Find(QueryP(ARequest, 'sid', ''));
+  s := FStore.Find(RequestSid(ARequest));
   if s = nil then
   begin
     Reply('{"ok":false,"err":"session gone"}', 'application/json; charset=utf-8', 410, AResponse);
@@ -1841,7 +1926,7 @@ var
   id: Integer;
   payload: TJSONObject;
 begin
-  sid := QueryP(ARequest, 'sid', '');
+  sid := RequestSid(ARequest);
   id := StrToIntDef(QueryP(ARequest, 'id', '0'), 0);
   s := FStore.Find(sid);
   if s = nil then
@@ -1854,7 +1939,7 @@ begin
     payload := LWProcessUpload(s, ARequest, id, err);
     if payload = nil then
     begin
-      Reply('{"ok":false,"err":' + TJSONString.Create(err).AsJSON + '}',
+      Reply('{"ok":false,"err":' + LWJsonEsc(err) + '}',
         'application/json; charset=utf-8', 400, AResponse);
       Exit;
     end;
@@ -1926,7 +2011,7 @@ var
   id: Integer;
   j: TJSONObject;
 begin
-  sid := QueryP(ARequest, 'sid', '');
+  sid := RequestSid(ARequest);
   id := StrToIntDef(QueryP(ARequest, 'id', '0'), 0);
   s := FStore.Find(sid);
   if s = nil then
@@ -1939,7 +2024,7 @@ begin
     saved := LWProcessDialogUpload(s, ARequest, id, err);
     if saved = '' then
     begin
-      Reply('{"ok":false,"err":' + TJSONString.Create(err).AsJSON + '}',
+      Reply('{"ok":false,"err":' + LWJsonEsc(err) + '}',
         'application/json; charset=utf-8', 400, AResponse);
       Exit;
     end;
@@ -1990,6 +2075,7 @@ begin
     Reply('500 无法打开文件', 'text/plain; charset=utf-8', 500, AResponse);
     Exit;
   end;
+  dname := LWSafeDownloadName(dname);   { M10：进头前再清洗一次 }
   LWDownloadRelease(token);   { 一次有效 }
 
   AResponse.Code := 200;
@@ -2023,6 +2109,7 @@ begin
     Reply('500 无法打开文件', 'text/plain; charset=utf-8', 500, AResponse);
     Exit;
   end;
+  dname := LWSafeDownloadName(dname);   { M10：进头前再清洗一次 }
   { 查看：不释放令牌（iframe 可能反复请求），续期即可 }
   LWDownloadTouch(token);
 
@@ -2079,7 +2166,7 @@ begin
       end;
       if payload = nil then
       begin
-        Reply('{"ok":false,"err":' + TJSONString.Create(err).AsJSON + '}',
+        Reply('{"ok":false,"err":' + LWJsonEsc(err) + '}',
           'application/json; charset=utf-8', 400, AResponse);
         Exit;
       end;
@@ -2109,7 +2196,7 @@ var
   s: TLWSession;
   j: TJSONObject;
 begin
-  s := FStore.Find(QueryP(ARequest, 'sid', ''));
+  s := FStore.Find(RequestSid(ARequest));
   if s = nil then
   begin
     Reply('{"ok":false,"err":"session gone"}', 'application/json; charset=utf-8', 410, AResponse);
@@ -2137,16 +2224,17 @@ var
   t, after, seq: Integer;
   j: TJSONObject;
 begin
-  sid := QueryP(ARequest, 'sid', '');
+  sid := RequestSid(ARequest);
   s := FStore.Find(sid);
   if s = nil then
   begin
-    Reply('{"cmd":null,"gone":true}', 'application/json; charset=utf-8', 200, AResponse);
+    Reply('{"cmd":null,"gone":true}', 'application/json; charset=utf-8', 410, AResponse);
     Exit;
   end;
   try
     s.Touch;
     t := StrToIntDef(QueryP(ARequest, 't', IntToStr(LW_POLL_MS)), LW_POLL_MS);
+    if t < 1000 then t := 1000;   { 低危：轮询时长夹取 [1000, 60000] }
     if t > 60000 then t := 60000;
     cmd := '';
     afterStr := QueryP(ARequest, 'after', '');
@@ -2197,10 +2285,20 @@ begin
 end;
 
 function TLWServer.RequestSid(var ARequest: TFPHTTPConnectionRequest): string;
+var
+  raw: string;
 begin
-  Result := QueryP(ARequest, 'sid', '');
+  { M7：会话标识优先从 HttpOnly Cookie 读取（SameSite=Strict，防 XSS 偷读和
+    Referer/代理日志泄露）；其次是 X-LW-Sid 自定义头（第三方 JS / 跨域调用）；
+    最后保留 ?sid= 查询串兼容旧客户端 }
+  raw := Trim(ARequest.Cookie);
+  if raw = '' then
+    raw := Trim(ARequest.GetCustomHeader('Cookie'));
+  Result := LWCookieValue(raw, 'lw_sid');
   if Result = '' then
     Result := Trim(ARequest.GetCustomHeader('X-LW-Sid'));
+  if Result = '' then
+    Result := QueryP(ARequest, 'sid', '');
 end;
 
 function TLWServer.ClientIP(var ARequest: TFPHTTPConnectionRequest): string;
@@ -2370,7 +2468,7 @@ begin
 
   if not LWLookupAjax(name, h) then
   begin
-    Reply('{"ok":false,"err":' + TJSONString.Create('未注册的 AJAX 端点: ' + name).AsJSON +
+    Reply('{"ok":false,"err":' + LWJsonEsc('未注册的 AJAX 端点: ' + name) +
       ',"names":"' + LWAjaxNames + '"}', 'application/json; charset=utf-8', 404, AResponse);
     Exit;
   end;
@@ -2396,7 +2494,8 @@ begin
       except
         on E: Exception do
         begin
-          ctx.Error(E.ClassName + ': ' + E.Message, 500);
+          { M9：对外固定文案，异常详情只进日志 }
+          ctx.Error('internal server error', 500);
           LWLog('[lw] AJAX ERROR ' + name + ': ' + E.ClassName + ': ' + E.Message);
         end;
       end;
@@ -2417,6 +2516,7 @@ procedure TLWServer.HandleRequest(Sender: TObject; var ARequest: TFPHTTPConnecti
 var
   handles: Boolean;
   rl: string;
+  counted: Boolean;
 begin
   { FPC 3.2.2 兼容路径：这个版本的 fphttpserver 没有连接升级机制，只能在
     请求回调里自己接管。握手应答、帧循环全部在 WSRun 里同步完成 —— 连接
@@ -2444,6 +2544,31 @@ begin
   GReqIdRoles := ReqAnyHeader(ARequest, LW_ID_ROLES_HDR);
   GReqIdToken := ReqAnyHeader(ARequest, LW_ID_TOKEN_HDR);
   GReqIdTs := ReqAnyHeader(ARequest, LW_ID_TS_HDR);
+  { 请求体上限（审计 3.10）：Content-Length 声明超限时直接 413，不读 body。
+    chunked（ContentLength<0）无法预检，交给 ParseBody 读后兜底检查。 }
+  if (FCfg.MaxBody > 0) and (ARequest.ContentLength > FCfg.MaxBody) then
+  begin
+    LWLogFmt('[lw] 请求体超限: length=%d max=%d path=%s',
+      [ARequest.ContentLength, FCfg.MaxBody, ARequest.PathInfo]);
+    try
+      Reply('{"ok":false,"err":"request body too large"}',
+        'application/json; charset=utf-8', 413, AResponse);
+    except
+    end;
+    Exit;
+  end;
+  { M6：进程级并发上限（--maxconn / ini maxconn），超限直接 503 }
+  counted := FCfg.MaxConn > 0;
+  if counted then
+  begin
+    if InterLockedIncrement(GActiveConns) > FCfg.MaxConn then
+    begin
+      InterLockedDecrement(GActiveConns);
+      Reply('{"ok":false,"err":"too many connections"}',
+        'application/json; charset=utf-8', 503, AResponse);
+      Exit;
+    end;
+  end;
   try
     try
       Route(ARequest, AResponse);
@@ -2454,7 +2579,14 @@ begin
       on E: Exception do
       begin
         try
-          Reply('{"ok":false,"err":' + TJSONString.Create(E.Message).AsJSON + '}',
+          if AResponse.ContentStream <> nil then
+          begin
+            if AResponse.FreeContentStream then
+              FreeAndNil(AResponse.ContentStream)
+            else
+              AResponse.ContentStream := nil;
+          end;
+          Reply('{"ok":false,"err":"internal server error"}',
             'application/json; charset=utf-8', 500, AResponse);
         except
         end;
@@ -2468,6 +2600,8 @@ begin
       end;
     end;
   finally
+    if counted then
+      InterLockedDecrement(GActiveConns);
     LWLangSetRequest('');
     GReqIdUser := '';
     GReqIdRoles := '';
@@ -2476,18 +2610,60 @@ begin
   end;
 end;
 
+{ M8：内置端点的允许方法表。空串 = 不校验（插件 /lw/ajax/ 等自行决定）。
+  GET 端点同时放行 HEAD（浏览器/探针会用 HEAD 检查资源） }
+function LWAllowedMethods(const APath: string): string;
+begin
+  Result := '';
+  if (APath = '/') or (APath = '/index.html') or (APath = '/favicon.ico') or
+     (APath = '/lw/api/forms') or (APath = '/lw/api/tree') or
+     (APath = '/lw/api/poll') or (APath = '/lw/api/log') or
+     (APath = '/lw/api/attach') or (APath = '/lw/download') or
+     (APath = '/lw/view') or (APath = '/lw/api/plugins') or
+     (APath = '/lw/api/captcha') or
+     (APath = '/lw/healthz') or (APath = '/lw/health') or
+     (Copy(APath, 1, 5) = '/ext/') or (Copy(APath, 1, 6) = '/ext-') or
+     (Copy(APath, 1, 8) = '/lw/tpl/') or
+     (APath = '/lw/lw.js') or (APath = '/lw/lw-hw.js') or
+     (APath = '/lw/lw.css') or (APath = '/lw/lw-alpine.js') or
+     (APath = '/lw/lw-alpine.css') or (APath = '/lw/alpine.min.js') then
+    Result := 'GET, HEAD'
+  else if (APath = '/lw/api/session') or (APath = '/lw/api/event') or
+     (APath = '/lw/api/detach') or
+     (APath = '/lw/api/close') or (APath = '/lw/api/upload') or
+     (APath = '/lw/api/dlg') or (APath = '/lw/api/dlgfile') or
+     (APath = '/lw/shutdown') then
+    Result := 'POST';
+end;
+
 procedure TLWServer.Route(var ARequest: TFPHTTPConnectionRequest;
   var AResponse: TFPHTTPConnectionResponse);
 var
   p, method, lf, tname, tfull: string;
   base, lp, formName, extVer, themeName: string;
   q: Integer;
+  am: string;
+  names: TStringList;
+  j: TJSONObject;
+  frms: TJSONArray;
+  fi: Integer;
+  s: TLWSession;
 begin
   method := UpperCase(ARequest.Method);
   p := ARequest.URL;
   q := Pos('?', p);
   if q > 0 then p := Copy(p, 1, q - 1);
   if p = '' then p := '/';
+  { M8：内置端点方法校验——方法不对返回 405 + Allow 头 }
+  am := LWAllowedMethods(p);
+  if (am <> '') and
+     (Pos(',' + method + ',', ',' + StringReplace(am, ' ', '', [rfReplaceAll]) + ',') = 0) then
+  begin
+    AResponse.SetCustomHeader('Allow', am);
+    Reply('{"ok":false,"err":"method not allowed"}',
+      'application/json; charset=utf-8', 405, AResponse);
+    Exit;
+  end;
 
   if FCfg.Verbose then
     LWLog(Format('[lw] %s %s', [method, p]));
@@ -2650,12 +2826,24 @@ begin
 
   if p = '/lw/api/forms' then
   begin
-    if Assigned(FLister) then
-    begin
-      { 交给 lwapp 生成清单 }
+    { M4：返回真实已注册窗体清单（FLister 由 lwapp 注入，避免反向依赖） }
+    names := TStringList.Create;
+    j := TJSONObject.Create;
+    try
+      if Assigned(FLister) then
+        FLister(names);
+      frms := TJSONArray.Create;
+      for fi := 0 to names.Count - 1 do
+        frms.Add(names[fi]);
+      j.Add('ok', True);
+      j.Add('ver', LW_VERSION);
+      j.Add('form', FCfg.DefaultForm);
+      j.Add('forms', frms);
+      Reply(j.AsJSON, 'application/json; charset=utf-8', 200, AResponse);
+    finally
+      j.Free;
+      names.Free;
     end;
-    Reply('{"ok":true,"ver":"' + LW_VERSION + '","form":"' + FCfg.DefaultForm + '"}',
-      'application/json; charset=utf-8', 200, AResponse);
     Exit;
   end;
 
@@ -2677,6 +2865,11 @@ begin
   if p = '/lw/api/attach' then
   begin
     ApiAttach(ARequest, AResponse);
+    Exit;
+  end;
+  if p = '/lw/api/detach' then
+  begin
+    ApiDetach(ARequest, AResponse);
     Exit;
   end;
   if p = '/lw/api/tree' then
@@ -2726,7 +2919,15 @@ begin
   end;
   if p = '/lw/api/close' then
   begin
-    FStore.Remove(QueryP(ARequest, 'sid', ''));
+    { 审计：会话关闭路径同样摘除页签（先摘再 Remove，Remove 负责释放） }
+    s := FStore.Find(RequestSid(ARequest));
+    if s <> nil then
+      try
+        s.DetachTab(QueryP(ARequest, 'tab', ''), QueryP(ARequest, 'pg', ''));
+      finally
+        FStore.Release(s);
+      end;
+    FStore.Remove(RequestSid(ARequest));
     Reply('{"ok":true}', 'application/json; charset=utf-8', 200, AResponse);
     Exit;
   end;
@@ -2804,31 +3005,6 @@ begin
     LWLog('[warn] ' + LWLangFmt('处理请求时出错: %s: %s', [E.ClassName, E.Message]));
 end;
 
-procedure TLWServer.WSPushCommand(ASession: TObject; const AJSON: string);
-var
-  s: TLWSession;
-  o: TJSONObject;
-  tree: TJSONObject;
-begin
-  s := ASession as TLWSession;
-  if not (s.PushSock is TSocketStream) then Exit;
-  { 指令连同当前组件树一起推：show/modal 指令的客户端渲染需要 tree
-    （长轮询模式下 tree 是 poll 响应附带的，WS 模式必须随帧给） }
-  tree := s.BuildPayload;
-  try
-    o := TJSONObject(GetJSON(AJSON));
-    try
-      o.Add('tree', tree);      { fpjson Add 接管 tree 所有权 }
-      tree := nil;
-      lwwebsocket.WSSendText(TSocketStream(s.PushSock), o.AsJSON);
-    finally
-      o.Free;
-    end;
-  finally
-    tree.Free;
-  end;
-end;
-
 { 升级 + 帧主循环。FPC 3.3.1 的约定：本方法返回后连接被标记
   IsUpgraded 且 FSocket 已置 nil —— socket 所有权移交给本方法，
   循环结束后必须自己 Free（AOwnSocket=True）。
@@ -2848,6 +3024,7 @@ var
   op: Byte;
   s: TLWSession;
   body, payload: TJSONObject;
+  jd: TJSONData;
   okconn: Boolean;
   idle: Integer;
   t0, t1, t2, t3: Int64;
@@ -2879,7 +3056,7 @@ begin
 
   { 绑定会话：WS 连接期间持有引用，sweeper 不会清理。
     FStore.Find 之后整个循环只在最外层 Release 这一次。 }
-  sid := aRequest.QueryFields.Values['sid'];
+  sid := RequestSid(aRequest);
   s := FStore.Find(sid);
   { 登记到 WS 连接表：停服时要靠它 shutdown 叫醒下面这个读循环 }
   LWWSRegister(sock);
@@ -2888,8 +3065,7 @@ begin
       if s <> nil then
       begin
         s.Touch;
-        s.PushSock := sock;
-        s.OnPushCommand := @WSPushCommand;
+        { M1：WS 直推机制已删除，推送统一走会话出站队列 + /lw/api/poll }
       end;
       { 帧主循环：30s 没帧不是错误 —— 发 ping 保活继续等（浏览器自动回
         pong，下一轮就收到帧把 idle 清零）。连续 ~10 分钟一个帧都没有才
@@ -2922,7 +3098,13 @@ begin
           body := nil;
           try
             try
-              body := TJSONObject(GetJSON(txt));
+              { 审计 3.8：GetJSON 可能返回数组/标量等合法 JSON，硬转
+                TJSONObject 会按对象布局读内存而错乱。先判类型。 }
+              jd := GetJSON(txt);
+              if (jd <> nil) and (jd.JSONType = jtObject) then
+                body := TJSONObject(jd)
+              else
+                jd.Free;
             except
               body := nil;
             end;
@@ -2949,7 +3131,7 @@ begin
               try
                 if payload = nil then
                   okconn := lwwebsocket.WSSendText(sock,
-                    '{"ok":false,"err":' + TJSONString.Create(err).AsJSON + '}')
+                    '{"ok":false,"err":' + LWJsonEsc(err) + '}')
                 else
                 begin
                   t2 := LWProfNow;
@@ -2973,11 +3155,6 @@ begin
         end;
       end;
     finally
-      if s <> nil then
-      begin
-        s.OnPushCommand := nil;
-        s.PushSock := nil;
-      end;
     end;
   finally
     LWWSUnregister(sock);

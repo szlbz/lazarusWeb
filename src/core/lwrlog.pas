@@ -110,9 +110,11 @@ begin
       while GBacklog.Count > 200 do
         GBacklog.Delete(0);
     end;
-  finally
-    LeaveCriticalSection(GLock);
-  end;
+
+  { 三条输出通道全部在同一把锁内完成。
+    以前只在取 sink/open 时加锁，真正的 WriteLn 都在锁外：两个请求线程
+    同时写日志文件时行会交错、半行覆盖甚至 Flush 撞车。
+    Windows 的 TCriticalSection 可重入，sink 内部再打日志不会死锁。 }
 
   { 控制台：console 子系统编译时 RTL 才会打开 Output（TextRec.Handle 有效）。
     注意 IsConsole 在这里靠不住 —— GUI 子系统（-WG）下它可能仍是 True，
@@ -148,6 +150,9 @@ begin
     except
       { 磁盘满/权限等，静默 }
     end;
+  end;
+  finally
+    LeaveCriticalSection(GLock);
   end;
 end;
 

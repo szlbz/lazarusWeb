@@ -457,8 +457,6 @@ begin
     end;
   if (first <> nil) and (first <> GetUserEdit) then
     Result := first
-  else if first <> GetUserEdit then
-    Result := first
   else
     Result := nil;
 end;
@@ -553,7 +551,7 @@ procedure TLWLoginForm.TryLogin;
 var
   S: TLWSessionBase;
   u, p, err, code, ip: string;
-  ok, capOk, justLocked: Boolean;
+  ok, capOk, justLocked, okU, okP: Boolean;
   minLeft: Integer;
   main: TCustomForm;
   cap: TLWCaptcha;
@@ -573,7 +571,15 @@ begin
   u := '';
   p := '';
   if GetUserEdit <> nil then u := GetUserEdit.Text;
-  if GetPassEdit <> nil then p := GetPassEdit.Text;
+  { 安全审计：口令读出后立即清空服务端控件值（本地 p 已持有副本），
+    避免口令长期留在窗体控件里、被后续 tree 刷新或页面回显带出去。
+    SecureLogin 下浏览器提交的是摘要，服务端仍拿到 PasswordChar 框的
+    明文/摘要文本，清空同样成立。 }
+  if GetPassEdit <> nil then
+  begin
+    p := GetPassEdit.Text;
+    GetPassEdit.Text := '';
+  end;
 
   { 1. 先验码，再验账号密码 —— 顺序不能反：先查账号就等于给暴力枚举
      开了后门（验证码的意义正是让"猜密码"必须一张图一次）。
@@ -641,10 +647,24 @@ begin
   err := '';
   if Assigned(FOnLogin) then
     FOnLogin(Self, u, p, ok, err)
+  else if not GCfg.AllowDemoDefaultLogin then
+  begin
+    { 生产模式：未挂 OnLogin 一律拒绝，不保留任何内建账号（安全审计 3.1a）。
+      ini 里 allowdemologin=0 开启此分支；应用必须自行挂 OnLogin 才算
+      完成认证。 }
+    ok := False;
+    err := '未配置认证回调（OnLogin），登录被拒绝';
+    LWLog('[login] 拒绝登录：未挂 OnLogin 且 allowdemologin=0');
+  end
   else
   begin
-    { 未挂事件：演示缺省账号 }
-    ok := (u = 'admin') and (p = 'admin');
+    { 兼容模式：未挂事件时用演示缺省账号。用恒时比较，避免 `=` 在首个
+      不同字节处提前返回而泄露"口令前缀猜对了多少"的计时侧信道。
+      两个比较都先求值到局部变量（FPC 的 and 默认短路，直接写在一个
+      表达式里会在用户名错时跳过口令比较，恒时性就没了）。 }
+    okU := LWSecureSameText(u, 'admin');
+    okP := LWSecureSameText(p, 'admin');
+    ok := okU and okP;
     if not ok then
       err := '用户名或密码错误（演示账号 admin / admin）';
   end;

@@ -127,6 +127,14 @@ function LWValidateTLSFiles(const ACert, AKey: string; out AErr: string): Boolea
   SHA256(token|值) 当口令上报，服务端用同一 token 复算比对。
   输入按 UTF-8 字节处理；自包含实现，避免 lwcore 依赖 fcl-hash。 }
 function LWSha256Hex(const AText: string): string;
+{ 恒时字符串比较：用于登录凭据等敏感串。
+  普通 `=` 比较在第一个不同字节处提前返回，耗时随"匹配前缀长度"变化，
+  攻击者可逐字节测出正确口令。本函数对整串逐字节累加差异，不提前退出。
+  长度不同时仍把较长串完整的字节跑一遍，让耗时与内容无关。 }
+function LWSecureSameText(const A, B: string): Boolean;
+{ 与系统区域设置无关的数值格式（审计 #3）：JSON 数字/小数解析统一用它，
+  避免 '1,5' 这类区域格式把数值解析错位。 }
+function LWInvariantFormatSettings: TFormatSettings;
 { 上传/浏览器选文件等服务端落地文件的根目录：默认 <exe目录>/uploads/，
   与"配置文件保存到 exe 目录"的部署约定一致；exe 旁不可写时自动退回
   <临时目录>/uploads/。部署/业务可在启动早期赋 LWUploadRoot 覆盖。 }
@@ -300,6 +308,7 @@ begin
   if fsBold in F.Style then st := st + 'b';
   if fsItalic in F.Style then st := st + 'i';
   if fsUnderline in F.Style then st := st + 'u';
+  if fsStrikeOut in F.Style then st := st + 's';   { 低危：补删除线映射 }
   Result.Add('style', st);
   Result.Add('color', ColorToCSS(F.Color));
 end;
@@ -653,6 +662,42 @@ begin
   for i := 0 to 7 do
     for p := 3 downto 0 do
       Result := Result + LowerCase(IntToHex(Byte(hs[i] shr (p * 8)), 2));
+end;
+
+function LWInvariantFormatSettings: TFormatSettings;
+begin
+  Result := DefaultFormatSettings;
+  Result.DecimalSeparator := '.';
+  Result.ThousandSeparator := #0;
+  Result.DateSeparator := '-';
+  Result.TimeSeparator := ':';
+  Result.ShortDateFormat := 'yyyy-mm-dd';
+  Result.LongDateFormat := 'yyyy-mm-dd';
+  Result.ShortTimeFormat := 'hh:nn:ss';
+  Result.LongTimeFormat := 'hh:nn:ss';
+end;
+
+function LWSecureSameText(const A, B: string): Boolean;
+var
+  i, n, na, nb: Integer;
+  diff: Byte;
+begin
+  na := Length(A);
+  nb := Length(B);
+  n := na;
+  if nb > n then n := nb;
+  diff := 0;
+  { 逐字节累加"差异位"：不提前退出，循环次数只取决于较长串长度，
+    与"前几个字节是否相同"无关。长度差单独并入 diff。 }
+  diff := diff or (Byte(na xor nb) and $FF);
+  for i := 1 to n do
+  begin
+    if (i <= na) and (i <= nb) then
+      diff := diff or (Ord(A[i]) xor Ord(B[i]))
+    else
+      diff := diff or $FF;   { 一侧缺字节：强制判不等 }
+  end;
+  Result := (diff = 0);
 end;
 
 initialization

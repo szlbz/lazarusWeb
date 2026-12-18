@@ -26,6 +26,12 @@
   正确的做法不是去改 LCL 的包（那会让 IDE 自带包被视为已修改，风险很大），
   而是让本单元在非 nogui 下退化成空实现 —— 真实 widgetset 本来就有完整的
   显示器 / 画布实现，压根不需要这套补丁。
+
+  ------------------------------------------------------------------
+  审计 4.6 中3：虚拟显示器 / 假字体 / 假 DC 的实现已统一抽到 lwvirtualws
+  （TLWVirtualDisplay + 单例 LWVD）。本单元的 TLWWidgetSet 与 GUI 档
+  lwproxyws.TLWVirtualWS 都转发到同一份实现，不再各维护一份约 200 行的
+  重复代码；两档行为（显示器尺寸、文本测量估算、DC 句柄）保持一致。
 }
 unit lwws;
 
@@ -47,11 +53,7 @@ implementation
 
 uses
   Classes, SysUtils, Math, Types, Graphics, LCLType, InterfaceBase, Forms,
-  noguiint, Menus, WSMenus, WSLCLClasses, lwtimer;
-
-const
-  LW_MONITOR_HANDLE = HMONITOR(1);
-  MONITORINFOF_PRIMARY_LW = 1;
+  noguiint, Menus, WSMenus, WSLCLClasses, lwtimer, lwvirtualws;
 
 type
   TLWWidgetSet = class(TNoGUIWidgetSet)
@@ -94,183 +96,122 @@ type
 
 var
   GInstalled: Boolean = False;
-  GScreenW: Integer = 1920;
-  GScreenH: Integer = 1080;
-  GFontHeightPx: Integer = 13;
+
+{ ---- 虚拟显示/画布/字体：统一转发到 lwvirtualws.TLWVirtualDisplay ---- }
 
 function TLWWidgetSet.EnumDisplayMonitors(hdc: HDC; lprcClip: PRect;
   lpfnEnum: MonitorEnumProc; dwData: LPARAM): LongBool;
-var
-  r: TRect;
 begin
-  Result := False;
-  if not Assigned(lpfnEnum) then Exit;
-  r.Left := 0;
-  r.Top := 0;
-  r.Right := GScreenW;
-  r.Bottom := GScreenH;
-  lpfnEnum(LW_MONITOR_HANDLE, 0, @r, dwData);
-  Result := True;
+  Result := LWVD.EnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData);
 end;
 
 function TLWWidgetSet.GetMonitorInfo(hMonitor: HMONITOR; lpmi: PMonitorInfo): Boolean;
 begin
-  Result := False;
-  if lpmi = nil then Exit;
-  FillChar(lpmi^, SizeOf(lpmi^), 0);
-  lpmi^.cbSize := SizeOf(lpmi^);
-  lpmi^.rcMonitor.Left := 0;
-  lpmi^.rcMonitor.Top := 0;
-  lpmi^.rcMonitor.Right := GScreenW;
-  lpmi^.rcMonitor.Bottom := GScreenH;
-  lpmi^.rcWork := lpmi^.rcMonitor;
-  lpmi^.dwFlags := MONITORINFOF_PRIMARY_LW;
-  Result := True;
+  Result := LWVD.GetMonitorInfo(hMonitor, lpmi);
 end;
 
 function TLWWidgetSet.MonitorFromWindow(hWnd: HWND; dwFlags: DWord): HMONITOR;
 begin
-  Result := LW_MONITOR_HANDLE;
+  Result := LWVD.MonitorFromWindow(hWnd, dwFlags);
 end;
 
 function TLWWidgetSet.MonitorFromPoint(pt: TPoint; dwFlags: DWord): HMONITOR;
 begin
-  Result := LW_MONITOR_HANDLE;
+  Result := LWVD.MonitorFromPoint(pt, dwFlags);
 end;
 
 function TLWWidgetSet.GetDpiForMonitor(hmonitor: HMONITOR; dpiType: TMonitorDpiType;
   out dpiX: UINT; out dpiY: UINT): HRESULT;
 begin
-  dpiX := 96;
-  dpiY := 96;
-  Result := S_OK;
-end;
-
-{ 虚拟字体：记录最近一次创建的字体像素高度，供文本测量估算使用 }
-function CurFontPx: Integer;
-begin
-  if GFontHeightPx <= 0 then
-    Result := 13
-  else
-    Result := GFontHeightPx;
+  Result := LWVD.GetDpiForMonitor(hmonitor, dpiType, dpiX, dpiY);
 end;
 
 function TLWWidgetSet.CreateCompatibleDC(DC: HDC): HDC;
 begin
-  Result := HDC(1000);
+  Result := LWVD.CreateCompatibleDC(DC);
 end;
 
 function TLWWidgetSet.DeleteDC(hDC: HDC): Boolean;
 begin
-  Result := True;
+  Result := LWVD.DeleteDC(hDC);
 end;
 
 function TLWWidgetSet.SelectObject(DC: HDC; GDIObj: HGDIOBJ): HGDIOBJ;
 begin
-  Result := 0;
+  Result := LWVD.SelectObject(DC, GDIObj);
 end;
 
 function TLWWidgetSet.CreateFontIndirect(const LogFont: TLogFont): HFONT;
 begin
-  if LogFont.lfHeight <> 0 then
-    GFontHeightPx := Abs(LogFont.lfHeight);
-  Result := HFONT(7000);
+  Result := LWVD.CreateFontIndirect(LogFont);
 end;
 
 function TLWWidgetSet.CreateFontIndirectEx(const LogFont: TLogFont;
   const LongFontName: string): HFONT;
 begin
-  if LogFont.lfHeight <> 0 then
-    GFontHeightPx := Abs(LogFont.lfHeight);
-  Result := HFONT(7001);
+  Result := LWVD.CreateFontIndirectEx(LogFont, LongFontName);
 end;
 
 function TLWWidgetSet.GetTextExtentPoint32(DC: HDC; Str: PChar; Count: Integer;
   var Size: TSize): Boolean;
-var
-  h: Integer;
 begin
-  h := CurFontPx;
-  Size.cx := Max(1, Round(Count * h * 0.55));
-  Size.cy := Round(h * 1.25) + 3;
-  Result := True;
+  Result := LWVD.GetTextExtentPoint32(DC, Str, Count, Size);
 end;
 
 function TLWWidgetSet.GetTextMetrics(DC: HDC; var TM: TTextMetric): Boolean;
-var
-  h: Integer;
 begin
-  h := CurFontPx;
-  TM.tmHeight := h;
-  TM.tmAscent := h - 3;
-  TM.tmDescent := 3;
-  TM.tmInternalLeading := 2;
-  TM.tmExternalLeading := 2;
-  TM.tmAveCharWidth := Max(6, Round(h * 0.5));
-  TM.tmMaxCharWidth := Max(8, Round(h * 0.9));
-  TM.tmWeight := 400;
-  TM.tmCharSet := 1;
-  TM.tmItalic := 0;
-  TM.tmUnderlined := 0;
-  TM.tmStruckOut := 0;
-  TM.tmPitchAndFamily := $22;
-  Result := True;
+  Result := LWVD.GetTextMetrics(DC, TM);
 end;
 
 function TLWWidgetSet.GetDeviceCaps(DC: HDC; Index: Integer): Integer;
 begin
-  { LOGPIXELSX/SY = 88/90，其余给个通用值 }
-  case Index of
-    88, 90: Result := 96;
-    6: Result := GScreenW;   { HORZRES }
-    10: Result := GScreenH;  { VERTRES }
-  else
-    Result := 0;
-  end;
+  Result := LWVD.GetDeviceCaps(DC, Index);
 end;
 
 function TLWWidgetSet.GetDC(hWnd: HWND): HDC;
 begin
-  Result := HDC(2000);
+  Result := LWVD.GetDC(hWnd);
 end;
 
 function TLWWidgetSet.ReleaseDC(hWnd: HWND; hDC: HDC): Integer;
 begin
-  Result := 1;
+  Result := LWVD.ReleaseDC(hWnd, hDC);
 end;
 
 function TLWWidgetSet.SetTextColor(DC: HDC; Color: TColorRef): TColorRef;
 begin
-  Result := Color;
+  Result := LWVD.SetTextColor(DC, Color);
 end;
 
 function TLWWidgetSet.SetBkColor(DC: HDC; Color: TColorRef): TColorRef;
 begin
-  Result := Color;
+  Result := LWVD.SetBkColor(DC, Color);
 end;
 
 function TLWWidgetSet.SaveDC(DC: HDC): Integer;
 begin
-  Result := 1;
+  Result := LWVD.SaveDC(DC);
 end;
 
 function TLWWidgetSet.RestoreDC(DC: HDC; SavedDC: Integer): Boolean;
 begin
-  Result := True;
+  Result := LWVD.RestoreDC(DC, SavedDC);
 end;
 
 function TLWWidgetSet.DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor;
 begin
-  Result := clBlack;
+  Result := LWVD.DCGetPixel(CanvasHandle, X, Y);
 end;
 
 procedure TLWWidgetSet.DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt;
   AColor: TColor);
 begin
+  LWVD.DCSetPixel(CanvasHandle, X, Y, AColor);
 end;
 
 procedure TLWWidgetSet.DCRedraw(CanvasHandle: HDC);
 begin
+  LWVD.DCRedraw(CanvasHandle);
 end;
 
 function TLWWidgetSet.CreateTimer(Interval: integer; TimerProc: TWSTimerProc): TLCLHandle;
@@ -285,8 +226,7 @@ end;
 
 procedure LWSetVirtualScreen(AWidth, AHeight: Integer);
 begin
-  if AWidth > 0 then GScreenW := AWidth;
-  if AHeight > 0 then GScreenH := AHeight;
+  LWVDSetVirtualScreen(AWidth, AHeight);
 end;
 
 procedure LWInstallWidgetSet;
@@ -331,16 +271,14 @@ end;
   都发生在工作线程里 —— 不隔离就必然堆损坏（gtk2 下打开网站即闪退）。 }
 
 uses
-  lwproxyws;
-
-var
-  GScreenW: Integer = 1920;
-  GScreenH: Integer = 1080;
+  lwproxyws, lwvirtualws;
 
 procedure LWSetVirtualScreen(AWidth, AHeight: Integer);
 begin
-  if AWidth > 0 then GScreenW := AWidth;
-  if AHeight > 0 then GScreenH := AHeight;
+  { 审计 4.6 中3 顺带修正：GUI 档以前只改本单元自己的两个变量，代理
+    widgetset 的虚拟显示器尺寸读的是另一份副本（改了不生效）；现在两档
+    共用 lwvirtualws 的同一份状态 }
+  LWVDSetVirtualScreen(AWidth, AHeight);
 end;
 
 procedure LWInstallWidgetSet;

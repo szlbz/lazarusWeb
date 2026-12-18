@@ -22,7 +22,7 @@ uses
   Dialogs, Grids, Calendar, CheckLst, Spin, ImgList,
   WSLCLClasses, WSControls, WSForms, WSStdCtrls, WSMenus, WSComCtrls,
   WSButtons, WSGrids, WSCalendar, WSCheckLst, WSSpin, WSDialogs, WSExtCtrls,
-  WSToolWin, WSImgList, WSFactory
+  WSToolWin, WSImgList, WSFactory, lwvirtualws
 {$IFDEF WINDOWS}
   , Win32Int          { TWin32WidgetSet：接口单元硬转型要求代理继承它 }
 {$ENDIF}
@@ -38,9 +38,11 @@ uses
   ;
 
 type
-  { 工作线程用的"无头"widgetset：虚拟显示器 + 假字体/DC，不碰 X/GTK/win32 }
-  TLWVirtualWS = class(TWidgetSet)
-    constructor Create; override;
+  { 工作线程用的"无头"widgetset：虚拟显示器 + 假字体/DC，不碰 X/GTK/win32。
+    审计 4.6 中3：虚拟显示/画布/字体部分已抽到 lwvirtualws.TLWVirtualWSBase
+    （与 nogui 部署档 lwws.TLWWidgetSet 共用一份实现），这里只保留本部署档
+    特有的 App* / 字体枚举 / 定时器 / 组件销毁语义 }
+  TLWVirtualWS = class(TLWVirtualWSBase)
     function LCLPlatform: TLCLPlatform; override;
     procedure AppInit(var ScreenInfo: TScreenInfo); override;
     procedure AppProcessMessages; override;
@@ -55,30 +57,6 @@ type
     function CreateTimer(Interval: integer; TimerFunc: TWSTimerProc): TLCLHandle; override;
     function DestroyTimer(TimerHandle: TLCLHandle): boolean; override;
     procedure DestroyLCLComponent(Sender: TObject); virtual;
-    function EnumDisplayMonitors(hdc: HDC; lprcClip: PRect; lpfnEnum: MonitorEnumProc;
-      dwData: LPARAM): LongBool; override;
-    function GetMonitorInfo(hMonitor: HMONITOR; lpmi: PMonitorInfo): Boolean; override;
-    function MonitorFromWindow(hWnd: HWND; dwFlags: DWord): HMONITOR; override;
-    function MonitorFromPoint(pt: TPoint; dwFlags: DWord): HMONITOR; override;
-    function GetDpiForMonitor(hmonitor: HMONITOR; dpiType: TMonitorDpiType;
-      out dpiX: UINT; out dpiY: UINT): HRESULT; override;
-    function CreateCompatibleDC(DC: HDC): HDC; override;
-    function DeleteDC(hDC: HDC): Boolean; override;
-    function SelectObject(DC: HDC; GDIObj: HGDIOBJ): HGDIOBJ; override;
-    function CreateFontIndirect(const LogFont: TLogFont): HFONT; override;
-    function CreateFontIndirectEx(const LogFont: TLogFont; const LongFontName: string): HFONT; override;
-    function GetTextExtentPoint32(DC: HDC; Str: PChar; Count: Integer; var Size: TSize): Boolean; override;
-    function GetTextMetrics(DC: HDC; var TM: TTextMetric): Boolean; override;
-    function GetDeviceCaps(DC: HDC; Index: Integer): Integer; override;
-    function GetDC(hWnd: HWND): HDC; override;
-    function ReleaseDC(hWnd: HWND; hDC: HDC): Integer; override;
-    function SetTextColor(DC: HDC; Color: TColorRef): TColorRef; override;
-    function SetBkColor(DC: HDC; Color: TColorRef): TColorRef; override;
-    function SaveDC(DC: HDC): Integer; override;
-    function RestoreDC(DC: HDC; SavedDC: Integer): Boolean; override;
-    function DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor; override;
-    procedure DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt; AColor: TColor); override;
-    procedure DCRedraw(CanvasHandle: HDC); override;
   end;
 
   { 按线程路由（面板家族） }
@@ -713,10 +691,13 @@ var
   GInstalled: Boolean = False;
   { 见 interface 里 LWProxyUseRealWidgetSet 的说明：默认 False }
   GRealAlways: Boolean = False;
-  GScreenW: Integer = 1920;
-  GScreenH: Integer = 1080;
-  GFontHeightPx: Integer = 13;
   FVirtual: TLWVirtualWS = nil;  { 工作线程的无头实现 }
+  { 审计 4.6 中2：线程路由判据契约 —— 下面所有 GReal* 捕获的真实 widgetset
+    类只允许在**主线程**（LWIsMainThread=True）被调用/读取状态。工作线程
+    一律走 FVirtual / 空基类；Gtk2/Qt/win32 的 widgetset 不是线程安全的，
+    任何"顺手在后台线程用一下真实类"都会偶发堆损坏（NOTES 坑 19）。
+    唯一例外：显式调用 LWProxyUseRealWidgetSet(True) 打开 GRealAlways
+    （单用户本地 demo，调用方自担并发风险，见 interface 说明）。 }
 
 var
   GRealWinControl: TWSWinControlClass = nil;   { 捕获的真实 TWinControl 类 }
@@ -749,12 +730,8 @@ begin
   Result := GRealAlways;
 end;
 
-{ ---------------- TLWVirtualWS：无头实现（照搬 nogui 部署档行为） ---------------- }
-
-constructor TLWVirtualWS.Create;
-begin
-  inherited Create;
-end;
+{ ---------------- TLWVirtualWS：无头实现（虚拟显示/画布/字体部分见
+  lwvirtualws.TLWVirtualWSBase，本段只保留部署档特有的 App/定时器语义） ---------------- }
 
 function TLWVirtualWS.LCLPlatform: TLCLPlatform;
 begin
@@ -767,7 +744,13 @@ end;
 
 procedure TLWVirtualWS.AppProcessMessages;
 begin
-  { 与 nogui 一致：工作线程泵消息时顺手处理同步队列 }
+  { 契约（审计 4.6 中4）：这里是在**工作线程**（会话窗体所在线程）里被
+    LCL 的 Application.ProcessMessages 调用的，顺手泵走本线程的同步队列。
+    语义注意：CheckSynchronize 只负责把排队的 Synchronize/QueueAsyncCall
+    回调在**调用它的这个线程**上执行 —— LCL 在这里并不提供"回到主线程"
+    的亲和性，也不该试图改成那样（会话界面的所有操作本来就在工作线程）。
+    调用方不得依赖这些回调跑在 GUI 主线程上：回调里不要碰真实 widgetset
+    （主线程专用的 GReal* 路由与此无关），也不要直接操作主窗体。 }
   if IsMultiThread then
     CheckSynchronize;
 end;
@@ -796,164 +779,6 @@ begin
 end;
 
 procedure TLWVirtualWS.DestroyLCLComponent(Sender: TObject);
-begin
-end;
-
-function TLWVirtualWS.EnumDisplayMonitors(hdc: HDC; lprcClip: PRect;
-  lpfnEnum: MonitorEnumProc; dwData: LPARAM): LongBool;
-var
-  r: TRect;
-begin
-  Result := False;
-  if not Assigned(lpfnEnum) then Exit;
-  r.Left := 0; r.Top := 0;
-  r.Right := GScreenW; r.Bottom := GScreenH;
-  lpfnEnum(HMONITOR(1), 0, @r, dwData);
-  Result := True;
-end;
-
-function TLWVirtualWS.GetMonitorInfo(hMonitor: HMONITOR; lpmi: PMonitorInfo): Boolean;
-begin
-  Result := False;
-  if lpmi = nil then Exit;
-  FillChar(lpmi^, SizeOf(lpmi^), 0);
-  lpmi^.cbSize := SizeOf(lpmi^);
-  lpmi^.rcMonitor.Left := 0; lpmi^.rcMonitor.Top := 0;
-  lpmi^.rcMonitor.Right := GScreenW; lpmi^.rcMonitor.Bottom := GScreenH;
-  lpmi^.rcWork := lpmi^.rcMonitor;
-  lpmi^.dwFlags := 1;
-  Result := True;
-end;
-
-function TLWVirtualWS.MonitorFromWindow(hWnd: HWND; dwFlags: DWord): HMONITOR;
-begin
-  Result := HMONITOR(1);
-end;
-
-function TLWVirtualWS.MonitorFromPoint(pt: TPoint; dwFlags: DWord): HMONITOR;
-begin
-  Result := HMONITOR(1);
-end;
-
-function TLWVirtualWS.GetDpiForMonitor(hmonitor: HMONITOR; dpiType: TMonitorDpiType;
-  out dpiX: UINT; out dpiY: UINT): HRESULT;
-begin
-  dpiX := 96; dpiY := 96;
-  Result := S_OK;
-end;
-
-function TLWVirtualWS.CreateCompatibleDC(DC: HDC): HDC;
-begin
-  Result := HDC(1000);
-end;
-
-function TLWVirtualWS.DeleteDC(hDC: HDC): Boolean;
-begin
-  Result := True;
-end;
-
-function TLWVirtualWS.SelectObject(DC: HDC; GDIObj: HGDIOBJ): HGDIOBJ;
-begin
-  Result := 0;
-end;
-
-function CurFontPx: Integer;
-begin
-  if GFontHeightPx <= 0 then Result := 13 else Result := GFontHeightPx;
-end;
-
-function TLWVirtualWS.CreateFontIndirect(const LogFont: TLogFont): HFONT;
-begin
-  if LogFont.lfHeight <> 0 then GFontHeightPx := Abs(LogFont.lfHeight);
-  Result := HFONT(7000);
-end;
-
-function TLWVirtualWS.CreateFontIndirectEx(const LogFont: TLogFont;
-  const LongFontName: string): HFONT;
-begin
-  if LogFont.lfHeight <> 0 then GFontHeightPx := Abs(LogFont.lfHeight);
-  Result := HFONT(7001);
-end;
-
-function TLWVirtualWS.GetTextExtentPoint32(DC: HDC; Str: PChar; Count: Integer;
-  var Size: TSize): Boolean;
-var
-  h: Integer;
-begin
-  h := CurFontPx;
-  Size.cx := Max(1, Round(Count * h * 0.55));
-  Size.cy := Round(h * 1.25) + 3;
-  Result := True;
-end;
-
-function TLWVirtualWS.GetTextMetrics(DC: HDC; var TM: TTextMetric): Boolean;
-var
-  h: Integer;
-begin
-  h := CurFontPx;
-  TM.tmHeight := h;
-  TM.tmAscent := h - 3;
-  TM.tmDescent := 3;
-  TM.tmInternalLeading := 2;
-  TM.tmExternalLeading := 2;
-  TM.tmAveCharWidth := Max(6, Round(h * 0.5));
-  TM.tmMaxCharWidth := Max(8, Round(h * 0.9));
-  TM.tmWeight := 400;
-  TM.tmCharSet := 1;
-  Result := True;
-end;
-
-function TLWVirtualWS.GetDeviceCaps(DC: HDC; Index: Integer): Integer;
-begin
-  case Index of
-    88, 90: Result := 96;
-    6: Result := GScreenW;
-    10: Result := GScreenH;
-  else
-    Result := 0;
-  end;
-end;
-
-function TLWVirtualWS.GetDC(hWnd: HWND): HDC;
-begin
-  Result := HDC(2000);
-end;
-
-function TLWVirtualWS.ReleaseDC(hWnd: HWND; hDC: HDC): Integer;
-begin
-  Result := 1;
-end;
-
-function TLWVirtualWS.SetTextColor(DC: HDC; Color: TColorRef): TColorRef;
-begin
-  Result := Color;
-end;
-
-function TLWVirtualWS.SetBkColor(DC: HDC; Color: TColorRef): TColorRef;
-begin
-  Result := Color;
-end;
-
-function TLWVirtualWS.SaveDC(DC: HDC): Integer;
-begin
-  Result := 1;
-end;
-
-function TLWVirtualWS.RestoreDC(DC: HDC; SavedDC: Integer): Boolean;
-begin
-  Result := True;
-end;
-
-function TLWVirtualWS.DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor;
-begin
-  Result := clBlack;
-end;
-
-procedure TLWVirtualWS.DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt; AColor: TColor);
-begin
-end;
-
-procedure TLWVirtualWS.DCRedraw(CanvasHandle: HDC);
 begin
 end;
 
@@ -4450,10 +4275,15 @@ begin
   WSRegisterLazAccessibleObject;
 end;
 
-{ 深拷贝 FindWSComponentClass 返回的 VClass：FPC 的类 VMT 全部在正偏移，
-  vmtMethodStart 起是虚方法指针数组、以 nil 结尾，拷贝 [0 .. 表尾) 即得一个
-  可正常派发虚方法的静态快照（块内指针仍指向原类的静态数据，永久有效）。
-  节点 VClass 会被 CreateVClass 原地改写，快照不受影响。 }
+{ 深拷贝 FindWSComponentClass 返回的 VClass：FPC 的类 VMT 布局见 RTL
+  objpash.inc —— 所有元数据都在正偏移（vmtInstanceSize=0、vmtParent/
+  vmtClassName 紧随其后，vmtMethodStart 起是虚方法指针数组、以 nil 结尾），
+  **没有负偏移字段**（那是 Delphi 的布局）。所以拷贝 [0 .. 表尾) 即得一个
+  可正常派发虚方法、也能读 ClassName/InstanceSize/ClassParent 的静态快照。
+  契约（审计 4.6 中1）：快照块只读 —— 只用于虚方法派发与类元数据读取，
+  不要往快照内存写；注册节点 VClass 会被 CreateVClass 原地改写，快照
+  不受影响（块内指针仍指向原类的静态数据，永久有效）。
+  安装时经 CaptureReal 做一次冒烟校验（见下）。 }
 function CopyVClass(P: TClass): TClass;
 type
   TPtrArr = array[0..0] of Pointer;
@@ -4475,29 +4305,45 @@ begin
 end;
 
 procedure SwapWSClasses;
+{ 取注册节点原类 -> 拍 VMT 静态快照 -> 安装期冒烟校验：
+  快照必须不是原类本身（否则路由会无限递归），且 InstanceSize /
+  ClassName / ClassParent 与原类一致（拷贝范围包含全部类元数据）。
+  校验失败直接抛异常，宁可安装期失败也不带着坏快照跑。 }
+function CaptureReal(C: TComponentClass): TClass;
+var
+  orig: TClass;
+begin
+  orig := FindWSComponentClass(C);
+  Result := CopyVClass(orig);
+  if (orig = nil) or (Result = nil) or (Result = orig) or
+     (TClass(Result).InstanceSize <> orig.InstanceSize) or
+     (TClass(Result).ClassName <> orig.ClassName) or
+     (TClass(Result).ClassParent <> orig.ClassParent) then
+    raise Exception.Create('lwproxyws: VClass 快照校验失败 ' + C.ClassName);
+end;
 begin
   { 面板家族：捕获真实类 + 注册按线程路由的代理类。
     注意 FindWSComponentClass 返回的是注册节点的 VClass（运行时构建的
     唯一内存块）：RegisterWSComponent 换 WSClass 时 CreateVClass 会
     原地 Move 改写这块内存，先捕获的指针随即"变成"代理类自身，
     主线程路由调用它就无限递归。必须 CopyVClass 拍静态快照。 }
-  GRealWinControl := TWSWinControlClass(CopyVClass(FindWSComponentClass(TWinControl)));
+  GRealWinControl := TWSWinControlClass(CaptureReal(TWinControl));
   RegisterWSComponent(TWinControl, TLWWSWinControl);
-  GRealCustomForm := TWSCustomFormClass(CopyVClass(FindWSComponentClass(TCustomForm)));
+  GRealCustomForm := TWSCustomFormClass(CaptureReal(TCustomForm));
   RegisterWSComponent(TCustomForm, TLWWSCustomForm);
-  GRealCustomMemo := TWSCustomMemoClass(CopyVClass(FindWSComponentClass(TCustomMemo)));
+  GRealCustomMemo := TWSCustomMemoClass(CaptureReal(TCustomMemo));
   RegisterWSComponent(TCustomMemo, TLWWSCustomMemo);
-  GRealCustomButton := TWSButtonClass(CopyVClass(FindWSComponentClass(TCustomButton)));
+  GRealCustomButton := TWSButtonClass(CaptureReal(TCustomButton));
   RegisterWSComponent(TCustomButton, TLWWSCustomButton);
-  GRealStatusBar := TWSStatusBarClass(CopyVClass(FindWSComponentClass(TStatusBar)));
+  GRealStatusBar := TWSStatusBarClass(CaptureReal(TStatusBar));
   RegisterWSComponent(TStatusBar, TLWWSStatusBar);
-  GRealMenuItem := TWSMenuItemClass(CopyVClass(FindWSComponentClass(TMenuItem)));
+  GRealMenuItem := TWSMenuItemClass(CaptureReal(TMenuItem));
   RegisterWSComponent(TMenuItem, TLWWSMenuItem);
-  GRealMenu := TWSMenuClass(CopyVClass(FindWSComponentClass(TMenu)));
+  GRealMenu := TWSMenuClass(CaptureReal(TMenu));
   RegisterWSComponent(TMenu, TLWWSMenu);
-  GRealMainMenu := TWSMenuClass(CopyVClass(FindWSComponentClass(TMainMenu)));
+  GRealMainMenu := TWSMenuClass(CaptureReal(TMainMenu));
   RegisterWSComponent(TMainMenu, TLWWSMainMenu);
-  GRealPopupMenu := TWSPopupMenuClass(CopyVClass(FindWSComponentClass(TPopupMenu)));
+  GRealPopupMenu := TWSPopupMenuClass(CaptureReal(TPopupMenu));
   RegisterWSComponent(TPopupMenu, TLWWSPopupMenu);
   { 会话专用家族：一律空实现（等价 nogui） }
   RegisterWSComponent(TCustomEdit, TWSCustomEdit);

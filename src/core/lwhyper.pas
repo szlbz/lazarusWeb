@@ -247,9 +247,12 @@ type
     procedure Route(var ARequest: TFPHTTPConnectionRequest;
       var AResponse: TFPHTTPConnectionResponse);
     { 转发请求到 worker；成功返回 True。失败时已回 502 并把该 worker
-      当场标记为 dead（不等下一轮 healthz），调用方可换 worker 重试 }
+      当场标记为 dead（不等下一轮 healthz）。ARetrySafe=True 表示连接都没
+      建立、请求一字节未发出，调用方才可换 worker 重试；False 时已执行过
+      （或可能执行过），不能再试，否则同一事件/上传会重复执行 }
     function ProxyHTTP(var ARequest: TFPHTTPConnectionRequest;
-      var AResponse: TFPHTTPConnectionResponse; AIndex: Integer): Boolean;
+      var AResponse: TFPHTTPConnectionResponse; AIndex: Integer;
+      out ARetrySafe: Boolean): Boolean;
     procedure Reply(const AText, AMime: string; ACode: Integer;
       var AResponse: TFPHTTPConnectionResponse);
     { 插件模式：宿主直出框架静态资源（/lw/*.js|css、/ext/*、favicon） }
@@ -306,6 +309,26 @@ procedure LWHyperBanner(const ACfg: TLWHyperConfig);
 function LWHyperUpdateTarget(const ACfg: TLWHyperConfig): string;
 
 implementation
+
+type
+  { 审计：转发重试可不可靠，取决于请求有没有真的发出去。fphttpclient 在
+    HTTPMethod 里把连接/发送/读取的异常一锅端抛出来，外部无法区分 ——
+    覆写 ConnectToServer 记下"TCP 连接是否建立成功"：连接都没建起来 = 请求
+    一个字节都没发出，换 worker 重试安全；连接已建立后的任何异常（发送中途
+    失败 / 读响应超时）worker 可能已经执行过，绝不能重试。 }
+  TLWTrackHTTPClient = class(TFPHTTPClient)
+  public
+    TcpConnected: Boolean;
+    procedure ConnectToServer(const AHost: String; APort: Integer;
+      UseSSL: Boolean = False); override;
+  end;
+
+procedure TLWTrackHTTPClient.ConnectToServer(const AHost: String;
+  APort: Integer; UseSSL: Boolean = False);
+begin
+  inherited ConnectToServer(AHost, APort, UseSSL);
+  TcpConnected := True;
+end;
 
 const
   POLL_MS = 2000;   { healthz 巡检间隔 }
@@ -547,11 +570,22 @@ begin
 end;
 
 procedure TLWWorker.Kill;
+var
+  exited: Boolean;
 begin
   if Proc <> nil then
   begin
     if Proc.Running then
+    begin
       Proc.Terminate(1);
+      { 审计：Terminate 只是发信号，不等它退就 Launch 下一个会撞端口/文件锁。
+        带超时等 worker 真正退出（win32 的 Terminate 内部最多等 5s，Unix 不等） }
+      exited := not Proc.Running;
+      if not exited then
+        exited := Proc.WaitOnExit(3000);
+      if not exited then
+        LWLogFmt('[hyper] worker :%d 强杀后 3 秒内仍未退出（放弃等待，继续）', [Port]);
+    end;
     Proc.Free;
     Proc := nil;
   end;
@@ -1802,6 +1836,7 @@ procedure TLWHyperServer.Route(var ARequest: TFPHTTPConnectionRequest;
 var
   p, method, sid, iconPath, localPath: string;
   idx: Integer;
+  retrySafe: Boolean;
   uiItems: TLWHyperUIItems;
   uiTotal: Integer;
   routeResult: TLWRouteHandled;
@@ -1900,14 +1935,19 @@ begin
     Exit;
   end;
 
-  { 死一个进程不能拖垮整体：转发失败立刻换下一个 worker 重试一次。
-    ProxyHTTP 失败时已把该 worker 标死并回 502 —— 标死让 PickWorker
-    下一把就跳过它，所以重试基本必中存活 worker }
-  if not ProxyHTTP(ARequest, AResponse, idx) then
+  { 死一个进程不能拖垮整体：转发失败立刻换下一个 worker 重试一次 —— 但仅限
+    "确定未处理"的情况（TCP 连接都没建立，请求一个字节都没发出）。连接已
+    建立后的失败（发送中途断/读响应超时）worker 可能已执行过，直接 502，
+    不能重试（审计：转发重试重复执行）。ProxyHTTP 失败时已把该 worker 标死
+    并回 502 —— 标死让 PickWorker 下一把就跳过它 }
+  if not ProxyHTTP(ARequest, AResponse, idx, retrySafe) then
   begin
-    idx := PickWorker('');
-    if idx >= 0 then
-      ProxyHTTP(ARequest, AResponse, idx);
+    if retrySafe then
+    begin
+      idx := PickWorker('');
+      if idx >= 0 then
+        ProxyHTTP(ARequest, AResponse, idx, retrySafe);
+    end;
   end;
 
   { 会话粘性：任何成功响应把请求携带的 sid 绑到该 worker；
@@ -1952,15 +1992,17 @@ begin
 end;
 
 function TLWHyperServer.ProxyHTTP(var ARequest: TFPHTTPConnectionRequest;
-  var AResponse: TFPHTTPConnectionResponse; AIndex: Integer): Boolean;
+  var AResponse: TFPHTTPConnectionResponse; AIndex: Integer;
+  out ARetrySafe: Boolean): Boolean;
 var
-  clt: TFPHTTPClient;
+  clt: TLWTrackHTTPClient;
   body, ms: TMemoryStream;
   i, n: Integer;
   name, val, ct: string;
 begin
   Result := False;
-  clt := TFPHTTPClient.Create(nil);
+  ARetrySafe := False;
+  clt := TLWTrackHTTPClient.Create(nil);
   body := nil;
   ms := TMemoryStream.Create;
   try
@@ -2011,6 +2053,9 @@ begin
       on E: Exception do
       begin
         LWLogFmt('[hyper] worker :%d 转发失败: %s', [FWorkers[AIndex].Port, E.Message]);
+        { 只有 TCP 连接都没建立（请求一个字节都没发出）才算"确定未处理"，
+          调用方才可以换 worker 重试；否则可能已执行过，不能重试 }
+        ARetrySafe := not clt.TcpConnected;
         { 当场标死：不等下一轮 healthz（间隔 2s，期间每个粘住的请求
           都会再撞一次）。下一轮探针通过（热身闸门后）会重新放行 }
         FWorkers[AIndex].Alive := False;

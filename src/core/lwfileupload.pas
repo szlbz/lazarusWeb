@@ -90,7 +90,12 @@ begin
   { 见接口注释：子类（TLWCamera）override 本方法追加自己的事件 }
   FLastFileName := APath;
   if FFiles.IndexOf(APath) < 0 then
+  begin
+    { 低危：只增不减会让长会话内存无限增长——保留最近 200 条，丢最旧 }
+    if FFiles.Count >= 200 then
+      FFiles.Delete(0);
     FFiles.Add(APath);
+  end;
 end;
 
 procedure TLWFileUpload.ClearUploaded;

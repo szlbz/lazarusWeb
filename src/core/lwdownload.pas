@@ -36,6 +36,7 @@ function LWDownloadRegister(const AFileName: string;
   const ADownloadName: string = ''; const AMime: string = ''): string;
 
 { 用令牌换回文件信息；返回 False 表示令牌无效/已过期 }
+
 function LWDownloadResolve(const AToken: string; out AFileName, ADownloadName,
   AMime: string): Boolean;
 
@@ -54,6 +55,11 @@ procedure LWDownloadSweep(AMinutes: Integer);
 { 按扩展名猜 MIME，lwhttp / lwdownload 共用 }
 function LWMimeOf(const AFileName: string): string;
 
+{ 下载名要进 Content-Disposition 响应头（审计 M10）：清掉控制字符、引号、
+  反斜杠、路径分隔与分号，限制长度；保留 UTF-8 字节（文件名走 RFC5987 
+  filename*=UTF-8'' 通道发出）。 }
+function LWSafeDownloadName(const S: string): string;
+
 implementation
 
 var
@@ -63,6 +69,8 @@ var
 
 procedure EnsureInit;
 begin
+  { 正常路径由下面的 initialization 段在单线程期预创建。
+    这里保留判空仅为兜底（例如单元被异常顺序调用时），不再有并发双检竞态。 }
   if GLock = nil then
   begin
     GLock := TCriticalSection.Create;
@@ -113,26 +121,52 @@ begin
   Result := '';
   if (AFileName = '') or (not FileExists(AFileName)) then Exit;
   EnsureInit;
-  CreateGUID(g);
-  Inc(GCounter);
-  Result := LowerCase(Copy(GUIDToString(g), 2, 16)) + IntToHex(GCounter, 4);
   e := TLWDownloadEntry.Create;
   e.FileName := ExpandFileName(AFileName);
   if ADownloadName <> '' then
     e.DownloadName := ExtractFileName(ADownloadName)
   else
     e.DownloadName := ExtractFileName(AFileName);
+  e.DownloadName := LWSafeDownloadName(e.DownloadName);   { M10：头注入清洗 }
   if AMime <> '' then
     e.Mime := AMime
   else
     e.Mime := LWMimeOf(e.DownloadName);
   e.Created := Now;
+  { 令牌生成与 GCounter 自增必须在同一把锁内：
+    以前 CreateGUID/Inc(GCounter) 在 GLock.Enter 之前，两个下载并发时
+    GCounter 自增丢失更新，令牌里的计数段可重复。全 GUID 已保证不可预测，
+    计数段仅作展示与排序，但仍需避免竞态。 }
   GLock.Enter;
   try
+    CreateGUID(g);
+    Inc(GCounter);
+    { 中危 4.4：令牌取满 GUID（128bit），不再只截前 16 位 hex }
+    Result := LowerCase(StringReplace(Copy(GUIDToString(g), 2, 36), '-', '',
+      [rfReplaceAll]));
     GItems.AddObject(Result, e);
   finally
     GLock.Leave;
   end;
+end;
+
+function LWSafeDownloadName(const S: string): string;
+var
+  i: Integer;
+  c: Char;
+begin
+  Result := '';
+  for i := 1 to Length(S) do
+  begin
+    c := S[i];
+    if (c < #32) or (c = #127) or (c = '"') or (c = '\') or (c = '/') or
+       (c = ';') or (c = ':') then
+      Continue;
+    Result := Result + c;
+  end;
+  Result := Trim(Result);
+  if Length(Result) > 200 then Result := Copy(Result, 1, 200);
+  if Result = '' then Result := 'download';
 end;
 
 function LWDownloadResolve(const AToken: string; out AFileName, ADownloadName,
@@ -223,6 +257,10 @@ begin
   FreeAndNil(GItems);
   FreeAndNil(GLock);
 end;
+
+initialization
+  { 预创建，消除两个 HTTP 线程同时首次 Register 的双检竞态 }
+  EnsureInit;
 
 finalization
   FinalizeDownloads;
