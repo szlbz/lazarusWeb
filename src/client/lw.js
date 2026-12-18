@@ -51,7 +51,12 @@ var LW = (function () {
         primary: false,/* 是否由本页签创建了这个会话 */
         multiTab: false,/* 本页签是"挂"到已有会话上的 */
         after: -1,     /* 推送游标：已经处理到的指令序号 */
-        inflight: 0    /* 在途事件数（判断"对话框是不是我引起的"） */
+        inflight: 0,   /* 在途事件数（判断"对话框是不是我引起的"） */
+        /* 事件幂等（审计）：页面实例标识 + 本页内单调递增的事件序号。
+           pg 每次加载新生成（刷新也换），服务端按 pg 建去重窗口；eseq 随
+           WS→HTTP 重试沿用同一值，服务端见到重复/过期序号直接回当前状态 */
+        pg: 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+        eseq: 0
     };
 
     /* ---------------- 工具 ---------------- */
@@ -421,7 +426,8 @@ var LW = (function () {
 
     function fire(node, ev, extra) {
         if (!S.sid) return;
-        var payload = { sid: S.sid, id: node.id, ev: ev, tab: S.tab };
+        var payload = { sid: S.sid, id: node.id, ev: ev, tab: S.tab,
+            pg: S.pg, eseq: ++S.eseq };
         if (extra) Ext.apply(payload, extra);
         /* 带上窗体值快照：没挂 OnChange 的编辑框（登录窗体的用户名/密码
            就是）平时不回传值，服务端只有初始 Text —— 点"登录"会拿旧密码
@@ -3549,6 +3555,17 @@ var LW = (function () {
             var t = String(Date.now());
             try { sessionStorage.setItem(BYE_KEY, t); } catch (e) { }
             try { localStorage.setItem(byeLsKey(), t); } catch (e) { }
+            /* 审计：页签离开通知服务端摘除挂接（多页签判定才能回落）。
+               sendBeacon 在卸载阶段仍能发出 POST；服务端按 pg 识别，
+               刷新前旧页迟到的信标会被忽略（新页 attach 已更新 pg） */
+            try {
+                if (S.sid && S.tab && navigator.sendBeacon) {
+                    navigator.sendBeacon(BASE + 'lw/api/detach?sid=' +
+                        encodeURIComponent(S.sid) + '&tab=' +
+                        encodeURIComponent(S.tab) + '&pg=' +
+                        encodeURIComponent(S.pg), '');
+                }
+            } catch (e2) { }
         });
     } catch (e) { }
 
@@ -3630,7 +3647,7 @@ var LW = (function () {
     }
 
     function newSession(cfg) {
-        api(BASE + 'lw/api/session', { form: cfg.form || '' }, function (resp, err) {
+        api(BASE + 'lw/api/session', { form: cfg.form || '', tab: S.tab || '', pg: S.pg }, function (resp, err) {
             booting = false;
             if (err || !resp || !resp.ok) {
                 showSplash(lwT('无法创建会话：') + (err || (resp && resp.err) || lwT('未知错误')));
@@ -3674,7 +3691,7 @@ var LW = (function () {
             if (resp.cmd) { try { handleCmd(resp.cmd, null, true); } catch (e) { log('resend cmd failed', e); } }
             log('attached to session', resp.sid);
             startChannels();
-        }, { params: { sid: sid }, timeout: 20000 });
+        }, { params: { sid: sid, tab: S.tab || '', pg: S.pg }, timeout: 20000 });
     }
 
     function boot() {

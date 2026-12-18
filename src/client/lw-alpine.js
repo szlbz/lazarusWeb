@@ -229,6 +229,11 @@ var LW = (function () {
         tver: -1,     /* 已应用的树版本（增量补丁用；-1 = 未知，下帧要全量） */
         nPatch: 0,    /* 收到并应用过的补丁数（诊断用，LW.stats() 可见） */
         nFull: 0,     /* 收到过的全量树数 */
+        /* 事件幂等（审计）：页面实例标识 + 本页内单调递增的事件序号。
+           pg 每次加载新生成（刷新也换），服务端按 pg 建去重窗口；eseq 随
+           WS→HTTP 重试沿用同一值，服务端见到重复/过期序号直接回当前状态 */
+        pg: 'p' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+        eseq: 0
     };
 
     /* ---------------- 工具 ---------------- */
@@ -872,7 +877,8 @@ var LW = (function () {
     function fire(id, ev, extra) {
         if (!S.sid) return;
         var node = S.ND[id];
-        var payload = { sid: S.sid, id: id, ev: ev, tab: S.tab };
+        var payload = { sid: S.sid, id: id, ev: ev, tab: S.tab,
+            pg: S.pg, eseq: ++S.eseq };
         /* 增量补丁：patch=1 声明本前端懂 ops，tver 是已应用的树版本。
            服务端 --patch=0 或没带这两个字段时一律回全量 —— 所以老缓存
            js、Ext 渲染层不会因为服务端开了补丁而白屏 */
@@ -4990,6 +4996,17 @@ var LW = (function () {
             var t = String(Date.now());
             try { sessionStorage.setItem(BYE_KEY, t); } catch (e) { }
             try { localStorage.setItem(byeLsKey(), t); } catch (e) { }
+            /* 审计：页签离开通知服务端摘除挂接（多页签判定才能回落）。
+               sendBeacon 在卸载阶段仍能发出 POST；服务端按 pg 识别，
+               刷新前旧页迟到的信标会被忽略（新页 attach 已更新 pg） */
+            try {
+                if (S.sid && S.tab && navigator.sendBeacon) {
+                    navigator.sendBeacon(BASE + 'lw/api/detach?sid=' +
+                        encodeURIComponent(S.sid) + '&tab=' +
+                        encodeURIComponent(S.tab) + '&pg=' +
+                        encodeURIComponent(S.pg), '');
+                }
+            } catch (e2) { }
         });
     } catch (e) { }
 
@@ -5069,7 +5086,7 @@ var LW = (function () {
     }
 
     function newSession(cfg) {
-        api(BASE + 'lw/api/session', { form: cfg.form || '' }, function (resp, err) {
+        api(BASE + 'lw/api/session', { form: cfg.form || '', tab: S.tab || '', pg: S.pg }, function (resp, err) {
             booting = false;
             if (err || !resp || !resp.ok) {
                 showSplash(lwT('无法创建会话：') + (err || (resp && resp.err) || lwT('未知错误')));
@@ -5113,7 +5130,7 @@ var LW = (function () {
             if (resp.cmd) { try { handleCmd(resp.cmd, null, true); } catch (e) { log('resend cmd failed', e); } }
             log('attached to session', resp.sid);
             startChannels();
-        }, { params: { sid: sid }, timeout: 20000 });
+        }, { params: { sid: sid, tab: S.tab || '', pg: S.pg }, timeout: 20000 });
     }
 
     function boot() {
