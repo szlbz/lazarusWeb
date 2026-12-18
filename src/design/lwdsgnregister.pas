@@ -926,13 +926,17 @@ begin
     + 'end;' + LE
     + LE
     + '{ 认证逻辑：真实项目在这里查数据库 / LDAP / 权限表，' + LE
-    + '  并把用户信息存到服务端会话级变量（按 sid 索引）。 }' + LE
+    + '  并把用户信息存到服务端会话级变量（按 sid 索引）。' + LE
+    + LE
+    + '  ★ 安全警示：下面这段 admin/admin 只是让你先跑通流程的演示占位，' + LE
+    + '  ★ 直接上线等于留了一个公开后门。正式部署前必须替换成真实校验，' + LE
+    + '  ★ 或在 lazarusWeb.ini 里设 allowdemologin=0 关闭内建缺省账号。 }' + LE
     + 'procedure T' + ResourceName + '.DoLoginEx(Sender: TObject;' + LE
     + '  const AUser, APass: string; var AOk: Boolean; var AErr: string);' + LE
     + 'begin' + LE
     + '  AOk := (AUser = ''admin'') and (APass = ''admin'');' + LE
     + '  if not AOk then' + LE
-    + '    AErr := ''用户名或密码错误'';' + LE
+    + '    AErr := ''用户名或密码错误（请先把 DoLoginEx 改成真实认证）'';' + LE
     + 'end;' + LE
     + LE;
 end;
