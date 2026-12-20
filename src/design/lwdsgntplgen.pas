@@ -169,6 +169,8 @@ begin
       else
         sMsg := 'lazarusWeb 窗口模板已生成（窗体 ' + FormName + '，' +
           IntToStr(Kids.Count) + ' 个顶层控件）：';
+      sMsg := sMsg + sLineBreak + '注意：新客户端模式以窗体 FlatMode 属性为准，' +
+        sLineBreak + '文件头 lw-tpl-mode 仅作旧客户端兼容回退，模板只作装饰层。';
       if FOut <> '' then
         sMsg := sMsg + sLineBreak + '  桌面：' + FOut;
       if FOutM <> '' then

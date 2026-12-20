@@ -12,7 +12,7 @@ uses
   lwchart, lwconfig, lwdbgrid, lwdbnav, lwhyper, lwlogin, lwpanel, lwreport, 
   lwrlog, lwui, lwweb, lwwebsocket, lwabout, lwsidemenu, lwpluginutil, 
   lwroute, lwpluginguard, lwpluginidentity, lwpluginauth, lwhyperplugin, 
-  lwhyperauth, lwhyperui, lwpwa, LazarusPackageIntf;
+  lwhyperauth, lwhyperui, lwpwa, lwhardware, lwtimer, LazarusPackageIntf;
 
 implementation
 

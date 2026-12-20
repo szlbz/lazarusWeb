@@ -889,7 +889,8 @@ begin
     '  ' + FormName + ' 的' + ModeText + '模板 —— 由 lwdesign 的 IDE' + sLineBreak +
     '  Tools 菜单「生成 lazarusWeb 窗体模板」生成（起始骨架）。' + sLineBreak +
     '  每个端一个文件：桌面 <窗体名>.html、移动 <窗体名>.m.html，均为装饰层；' + sLineBreak +
-    '  文件头的 lw-tpl-mode 决定浏览器按浮窗还是整页渲染。两种标记并存时 flat 优先。' + sLineBreak +
+    '  文件头 lw-tpl-mode 是旧客户端的模式入口（两种标记并存时 flat 优先）；' + sLineBreak +
+    '  新客户端以服务端 TLWForm.FlatMode 属性为准，标记退化为兼容回退，模板只作装饰。' + sLineBreak +
     '  本模板只作背景/装饰层：不重排控件、不使用花括号控件名占位符。' + sLineBreak +
     '  控件继续由框架按 LFM 的 Left/Top 绝对定位，' + Note + '。' + sLineBreak +
     '  可在下面 <style> 与 <div> 里加背景、花纹、说明文字等装饰；' + sLineBreak +
