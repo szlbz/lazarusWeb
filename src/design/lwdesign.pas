@@ -8,8 +8,8 @@ unit lwdesign;
 interface
 
 uses
-  lwdsgnregister, lwdsgntplgen, lwdsgntplcore, lwdsgnconvert, lwconvert_core, 
-  ulwconvertgui, LazarusPackageIntf;
+  lwdsgnregister, lwdsgntplgen, lwdsgntplcore, lwdsgnconvert, 
+  LazarusPackageIntf;
 
 implementation
 
