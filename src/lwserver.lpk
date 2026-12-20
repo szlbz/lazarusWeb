@@ -15,6 +15,9 @@
           <GenerateDebugInfo Value="False"/>
         </Debugging>
       </Linking>
+      <Other>
+        <CustomOptions Value="-dLW_VIRTUALTREEVIEW"/>
+      </Other>
     </CompilerOptions>
     <Description Value="lazarusWeb 服务端：序列化 / 会话 / HTTP / 上传（nogui 下自动装 widgetset 补丁；其它 widgetset 下补丁为空实现）。本包不依赖 VirtualTreeView，任意 widgetset 均可编译，包括 --ws=nogui；VST 序列化桥接（lwvirtualtree + lwwriter/lwdispatch 的 LW_VIRTUALTREEVIEW 分支）默认关闭，需要时在引用本包源码的工程里自行定义该宏并提供 VST 单元路径"/>
     <License Value="LGPL"/>
@@ -154,16 +157,19 @@
       </Item33>
     </Files>
     <CompatibilityMode Value="True"/>
-    <RequiredPkgs Count="3">
+    <RequiredPkgs Count="4">
       <Item1>
-        <PackageName Value="LCL"/>
+        <PackageName Value="laz.virtualtreeview_package"/>
       </Item1>
       <Item2>
-        <PackageName Value="FCL"/>
+        <PackageName Value="LCL"/>
       </Item2>
       <Item3>
-        <PackageName Value="lwcore"/>
+        <PackageName Value="FCL"/>
       </Item3>
+      <Item4>
+        <PackageName Value="lwcore"/>
+      </Item4>
     </RequiredPkgs>
     <UsageOptions>
       <UnitPath Value="$(PkgOutDir)"/>
