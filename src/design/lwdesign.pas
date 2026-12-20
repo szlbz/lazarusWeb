@@ -8,8 +8,7 @@ unit lwdesign;
 interface
 
 uses
-  lwdsgnregister, lwdsgntplgen, lwdsgntplcore, lwdsgnconvert, 
-  LazarusPackageIntf;
+  lwdsgnregister, lwdsgntplgen, lwdsgntplcore, LazarusPackageIntf;
 
 implementation
 
@@ -17,7 +16,6 @@ procedure Register;
 begin
   RegisterUnit('lwdsgnregister', @lwdsgnregister.Register);
   RegisterUnit('lwdsgntplgen', @lwdsgntplgen.Register);
-  RegisterUnit('lwdsgnconvert', @lwdsgnconvert.Register);
 end;
 
 initialization

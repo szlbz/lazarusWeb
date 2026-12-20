@@ -1645,7 +1645,9 @@ begin
       TLWDBVirtualTreeView 是 VirtualTreeView，节点按需生成，
       可设 TextFields 显示多列（如 'name;id;note'）。 }
     TLWDBTreeView,
+    {$IFDEF LW_VIRTUALTREEVIEW}
     TLWDBVirtualTreeView,
+    {$endif}
     { 浏览器本地硬件通道（读卡器 / 高拍仪 / 串口 / 自定义 HID）：
       Kind 选通道，Profile 指到 hwprofiles\*.json（或直接贴 JSON），
       OnData 里用 hw.Field('cardNo') 取字段。HID/Serial/USB 三条
