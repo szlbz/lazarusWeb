@@ -975,7 +975,12 @@ var LW = (function () {
             chk: !!node.checked,
             ind: node.state === 2,
             down: !!node.down,
-            val: node.value != null ? node.value : 0,
+            /* 进度条/滑条：服务端下发的字段是 pos/max（没有 value），首屏
+               初始化漏了会渲染成 "undefined / undefined"、滑块停在 0 */
+            pos: node.pos != null ? node.pos : 0,
+            max: node.max != null ? node.max : 100,
+            val: node.value != null ? node.value
+                : (k === 'trackbar' && node.pos != null ? node.pos : 0),
             idx: node.index != null ? node.index : -1,
             iso: (k === 'datetimeedit' && node.dtkind === 'datetime')
                 ? String(node.iso || '').replace(' ', 'T') : (node.iso || ''),
