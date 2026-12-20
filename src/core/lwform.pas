@@ -39,6 +39,7 @@ type
     FWebClosing: Boolean;
     FWebVisible: Boolean;
     FLWTheme: TLWThemeMode;
+    FFlatMode: Boolean;
   protected
     procedure DoClose(var CloseAction: TCloseAction); override;
     { .lfm 加载完后把窗体名还原成设计期名字。
@@ -87,6 +88,12 @@ type
       这里只是"没选过时的默认值"。Ext 渲染层不看这个属性（它用
       --theme=crisp 那套 Ext 皮肤）。 }
     property LWTheme: TLWThemeMode read FLWTheme write FLWTheme default twAuto;
+    { 浏览器端整页平面模式（无标题栏/边框/拖角，整块铺满视口）。
+      默认 False = 现有浮窗模式，需显式开启。模式由服务端窗体属性决定，
+      不再随视口宽度/布局分支变化 —— 这是与 lw-tpl-mode 模板标记的本质区别：
+      后者由客户端按布局读取 .html/.m.html，窄窗缺模板就会退回浮窗。
+      新客户端优先读序列化出去的 f.flat；旧客户端不认识该键，仍走模板标记。 }
+    property FlatMode: Boolean read FFlatMode write FFlatMode default False;
   end;
 
 { 主题模式 -> 前端认的字符串 }

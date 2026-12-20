@@ -24,8 +24,8 @@
 
   编译模式决定行为：
 
-    - nogui 构建（LCLnogui）—— 没有 GUI 能力，LWRunPanel 保持
-      以前的 "while True do Sleep" 阻塞循环，tests/CI 不受影响；
+    - nogui 构建（LCLnogui）—— 没有 GUI 能力，LWRunPanel 同线程跑
+      accept 循环；服务被停（Stop / /lw/shutdown）后返回，进程正常退出；
       整个 TLWPanelForm 与 lfm 资源都在 $IFnDEF 里，不参与编译；
     - win32 构建（LCLwin32 + -WG）—— 默认显示本面板并跑
       Application 消息循环，双击 exe 不再弹出大黑终端；
@@ -240,8 +240,9 @@ begin
         Exit;
       end;
     end;
-    while True do
-      Sleep(500);
+    { accept 循环返回 = 服务已经被人停掉（/lw/shutdown 的看护线程，或
+      外部直接调 Stop）。这里返回 lwapp，让它走 finally 释放服务器、RTL
+      正常收尾 —— 以前这里是 while True 空转，进程只能靠强杀结束 }
     Exit;
   end;
 
@@ -551,8 +552,8 @@ begin
       Exit;
     end;
   end;
-  while True do
-    Sleep(500);
+  { Start 返回即说明服务已被停掉（/lw/shutdown 或外部 Stop）。
+    直接返回，让 lwapp 的 finally 与 RTL 收尾正常跑完，进程干净退出 }
 end;
 
 {$ENDIF}

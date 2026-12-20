@@ -25,7 +25,7 @@
 (function (W, D) {
     'use strict';
 
-    var VER = '1.0.0';
+    var VER = '1.1.0';
     var HOOK = '__lwHW';          /* 渲染层注入的桥：fireById / sid / renderer */
     var M = {};                   /* id -> state */
     var KB = null;                /* 全局键盘缓冲（同一时刻只有一组监听） */
@@ -563,9 +563,12 @@
        浏览器拿不到的能力都在这条路上：二代证 SAM 解密、OCR、厂商 SDK。
        探测失败（桥没启动）只把 T5 标成不可用，绝不报错，其余通道照常。
 
-       两个与浏览器策略相关的注意点：
-         · https 页面访问回环地址属于"私有网络访问"，桥那边回了
-           Access-Control-Allow-Private-Network，所以 Chromium 放行；
+       与浏览器策略相关的注意点（Chrome 142 起变了，见下面的 lnaState）：
+         · "公网页面 -> 回环地址"不再靠 PNA 预检头放行，而是**权限门控**：
+           要 loopback-network 权限，浏览器弹一次提示、用户允许，请求才发得出去；
+         · 页面自己就在 127.0.0.1 / localhost 时两端口同级，不触发检查；
+         · http 页面（非安全上下文）权限一律拒绝，连提示都没有 —— 这是"突然
+           全挂"最常见的根因，错误信息必须说清，而不是留一句"连不上桥"；
          · Firefox/Safari 对 https 页面里的 http 子资源更保守，可能直接拦掉，
            表现是 fetch 抛 TypeError —— 这里给一句人话，而不是白屏。 */
 
@@ -601,26 +604,104 @@
         });
     }
 
+    /* ---------- LNA：Chromium 的本地网络访问权限（Chrome 142 起默认强制） ----------
+       只拦"较公开地址空间跨进较私密地址空间"：public -> loopback 要权限；
+       页面自己在 127.0.0.1/localhost 时同级，不查。权限名 145+ 是
+       loopback-network，145 之前是 local-network-access（旧名仍在，作别名）。
+       PNA 的 Access-Control-Request/Allow-Private-Network 从未真正强制、已废弃；
+       桥继续发 Allow 头无害，但能否发请求只看权限，不看桥的响应头。 */
+    var LNA_NAMES = ['loopback-network', 'local-network-access'];
+
+    function pageIsLoopback() {
+        var h = String(location.hostname || '').toLowerCase();
+        return (h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]');
+    }
+
+    /* 'same-space' 同级不检查 | 'granted' 已允许 | 'prompt' 待授权
+       'denied' 已拒绝 | 'insecure' http 页面（权限一律拒绝）| 'na' 浏览器没这个权限 */
+    function lnaState() {
+        if (pageIsLoopback()) return Promise.resolve('same-space');
+        if (W.isSecureContext !== true) return Promise.resolve('insecure');
+        var P = navigator.permissions;
+        if (!P || !P.query) return Promise.resolve('na');
+        return lnaQuery(P, 0);
+    }
+
+    function lnaQuery(P, i) {
+        if (i >= LNA_NAMES.length) return Promise.resolve('na');
+        var q = null;
+        try { q = P.query({ name: LNA_NAMES[i] }); } catch (e) { q = null; }
+        if (!q || typeof q.then !== 'function') return lnaQuery(P, i + 1);
+        return q.then(function (s) {
+            var v = (s && s.state) || 'prompt';
+            return (v === 'granted' || v === 'denied') ? v : 'prompt';
+        }, function () { return lnaQuery(P, i + 1); });
+    }
+
+    /* 不管页面自己落在哪个地址空间，直接问权限态 —— 用于"请求已经失败"之后
+       回头定性：是权限被拒，还是桥没启动。 */
+    function lnaAsk() {
+        var P = navigator.permissions;
+        if (!P || !P.query) return Promise.resolve('na');
+        return lnaQuery(P, 0);
+    }
+
+    function lnaText(k) {
+        if (k === 'prompt')
+            return '待授权：点「读取一次」并在提示里允许访问本机设备（仅第一次）';
+        if (k === 'insecure')
+            return '当前页面不是安全上下文：Chrome 对 http 页面一律拒绝回环权限，' +
+                   '连提示都不给。改用 https 或 localhost 打开本页';
+        if (k === 'denied')
+            return '浏览器已拒绝本页访问回环地址：在站点设置里把「回环网络 / 本地网络」' +
+                   '改为允许后刷新';
+        return '';
+    }
+
+    /* 探测桥。顺序很关键：先问权限，再决定要不要真的发请求 ——
+       权限还是 prompt 时在页面加载阶段直接 fetch 会被判失败，还会平白弹一次窗，
+       所以那种情况只回报"待授权"，真正打请求留给"读取一次"那个点击手势。 */
     function probeBridge(base, force) {
         var c = BR[base];
         if (!force && c && (Date.now() - (c.at || 0)) < 5000) return Promise.resolve(c);
+        return lnaState().then(function (perm) {
+            if (perm === 'insecure' || perm === 'denied' || perm === 'prompt') {
+                c = {
+                    ok: false, base: base, at: Date.now(), devices: [], perm: perm,
+                    pending: (perm === 'prompt'), err: lnaText(perm)
+                };
+                BR[base] = c;
+                return c;
+            }
+            return pingBridge(base, perm);
+        });
+    }
+
+    function pingBridge(base, perm) {
         return fetchJSON(base + '/ping', { mode: 'cors', cache: 'no-store' }, 1500).then(function (r) {
             var ok = !!(r.json && r.json.ok);
-            c = {
-                ok: ok, base: base, at: Date.now(),
+            var c = {
+                ok: ok, base: base, at: Date.now(), perm: perm || 'na',
                 devices: (r.json && r.json.devices) || [],
                 err: ok ? '' : ('桥返回 HTTP ' + r.status)
             };
             BR[base] = c;
             return c;
         })['catch'](function (e) {
-            c = {
-                ok: false, base: base, at: Date.now(), devices: [],
-                err: '连不上桥 ' + base + '（' + readableError(e, '本地桥') +
-                     '）。先在本机启动 hwbridge.exe'
-            };
-            BR[base] = c;
-            return c;
+            /* 走到这里通常是没启动桥，但也可能是"浏览器把人拦了"：
+               页面同级（loopback）却仍被拒，说明有策略或地址空间覆盖在起作用，
+               这时问一次权限就能定性，别让用户去翻桥的日志 */
+            return lnaAsk().then(function (now) {
+                var c = {
+                    ok: false, base: base, at: Date.now(), devices: [], perm: now,
+                    err: (now === 'denied')
+                        ? lnaText('denied')
+                        : ('连不上桥 ' + base + '（' + readableError(e, '本地桥') +
+                           '）。先在本机启动 hwbridge.exe')
+                };
+                BR[base] = c;
+                return c;
+            });
         });
     }
 
@@ -748,6 +829,13 @@
         st.bridge = base;
         setStatus(st, '连接本地桥…', false);
         return probeBridge(base, true).then(function (b) {
+            if (b.pending) {
+                /* 首次使用：权限还停在 prompt。这不是错误（页面加载阶段也不该弹窗），
+                   把原因挂在状态行上，等用户点「读取一次」时由手势触发授权 */
+                st.open = false;
+                setStatus(st, b.err, false);
+                return;
+            }
             if (!b.ok) {
                 st.open = false;
                 emitError(st, b.err);
@@ -772,8 +860,20 @@
         }
         st.bridge = base;
         st.device = base.replace(/^https?:\/\//, '') + ' · ' + dev;
-        setStatus(st, '正在读…（' + dev + '）', false);
-        fetchJSON(base + '/exec', {
+        /* 这里是从点击事件进来的，有用户手势 —— 正是可以触发 LNA 授权提示的时机。
+           先排除"怎么点都不会成功"的两种情形，免得用户以为是桥坏了 */
+        return lnaState().then(function (perm) {
+            if (perm === 'insecure' || perm === 'denied') {
+                emitError(st, lnaText(perm));
+                return;
+            }
+            setStatus(st, perm === 'prompt' ? '等待浏览器授权…' : '正在读…（' + dev + '）', false);
+            return doExec(st, p, base, dev, perm);
+        });
+    }
+
+    function doExec(st, p, base, dev, perm) {
+        return fetchJSON(base + '/exec', {
             method: 'POST', mode: 'cors', cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ device: dev, arg: p.arg || {} })
@@ -795,7 +895,13 @@
             setStatus(st, '读到 ' + n + ' 个字段 · ' + (j.ms || 0) + ' ms', false);
             emit(st, 'frame');
         })['catch'](function (e) {
-            emitError(st, readableError(e, '本地桥'));
+            /* 失败可能是"用户点了拒绝"：权限已从 prompt 变 denied，
+               这时给出可照做的处置，比一句"连不上桥"有用得多 */
+            return lnaState().then(function (now) {
+                emitError(st, (now === 'denied') ? lnaText('denied') : readableError(e, '本地桥'));
+            }, function () {
+                emitError(st, readableError(e, '本地桥'));
+            });
         });
     }
 
