@@ -2580,12 +2580,10 @@ begin
       begin
         try
           if AResponse.ContentStream <> nil then
-          begin
-            if AResponse.FreeContentStream then
-              FreeAndNil(AResponse.ContentStream)
-            else
-              AResponse.ContentStream := nil;
-          end;
+            { FPC 3.2.2 的 FreeAndNil 是 var 参数，不能传属性（报 Can't take
+              the address of constant expressions）；置 nil 走 SetContentStream：
+              FreeContentStream=True 时自行释放旧流，False 时只摘链 }
+            AResponse.ContentStream := nil;
           Reply('{"ok":false,"err":"internal server error"}',
             'application/json; charset=utf-8', 500, AResponse);
         except
