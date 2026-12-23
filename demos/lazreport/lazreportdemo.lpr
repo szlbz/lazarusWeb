@@ -6,16 +6,19 @@ program lazreportdemo;
 { lazarusWeb :: LazReport 在线报表设计器 demo
   运行：lazreportdemo.exe --port=8120   浏览器打开 http://127.0.0.1:8120/
 
-  本 demo 必须用 win32 控件集构建：
-      lazbuild --ws=win32 demos\lazreport\lazreportdemo.lpi
-  或  build.bat lazreport
+  本 demo 必须用宿主平台的真实控件集构建（Windows win32 / Linux gtk2 /
+  macOS cocoa；不能用 nogui）：
+      Windows:  build.bat lazreport
+      其他平台: ./build.sh lazreport
+      或        lazbuild -B demos/lazreport/lazreportdemo.lpi
 
   理由与 fastreport demo 完全一样，两条叠在一起：
 
-  1) 编译期：LazReport 的排版要量字（GDI 的 GetTextExtent）、PDF 导出
+  1) 编译期：LazReport 的排版要量字（GDI / GTK 的 GetTextExtent）、PDF 导出
      （addons\lrFclPDFExport -> fcl-pdf）要真画布；nogui 控件集连
-     PrintersDlgs 都缺（printers 单元只有 win32 目录里有 printersdlgs.ppu）。
-     所以 .lpi 里既有 LCLWidgetType=win32，也显式依赖 Printer4Lazarus。
+     PrintersDlgs 都缺（printers 单元只有真实控件集目录里有 printersdlgs）。
+     .lpi 不写死 LCLWidgetType（由 lazbuild 取宿主平台默认），并显式依赖
+     Printer4Lazarus。
 
   2) 运行期：框架默认把 HTTP 工作线程路由到无头 widgetset，那里的
      CreateCompatibleDC 返回假句柄 HDC(1000)，字体会量成 0 宽、
