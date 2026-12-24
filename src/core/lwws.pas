@@ -52,7 +52,7 @@ implementation
 {$IFDEF LCLnogui}
 
 uses
-  Classes, SysUtils, Math, Types, Graphics, LCLType, InterfaceBase, Forms,
+  Classes, SysUtils, Math, Types, Graphics, GraphType, LCLType, InterfaceBase, Forms,
   noguiint, Menus, WSMenus, WSLCLClasses, lwtimer, lwvirtualws;
 
 type
@@ -92,6 +92,20 @@ type
     { 定时器：转给 lwtimer 的线程实现，标准 TTimer 在 nogui 下可用 }
     function CreateTimer(Interval: integer; TimerProc: TWSTimerProc): TLCLHandle; override;
     function DestroyTimer(TimerHandle: TLCLHandle): boolean; override;
+    { 虚拟位图：nogui 没有 GDI 位图，TBitBtn/TSpeedButton 带 Glyph、TImageList
+      会走 RawImage 链。转发到 lwvirtualws 的内存位图实现 }
+    function DeleteObject(GDIObject: HGDIOBJ): Boolean; override;
+    function RawImage_CreateBitmaps(const ARawImage: TRawImage;
+      out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean; override;
+    function RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+      out ADesc: TRawImageDescription): Boolean; override;
+    function RawImage_DescriptionFromDevice(ADC: HDC;
+      out ADesc: TRawImageDescription): Boolean; override;
+    function RawImage_FromBitmap(out ARawImage: TRawImage;
+      ABitmap, AMask: HBITMAP; ARect: PRect): Boolean; override;
+    function CreateBitmap(Width, Height: Integer; Planes, BitCount: Longint;
+      BitmapBits: Pointer): HBITMAP; override;
+    function CreateCompatibleBitmap(DC: HDC; Width, Height: Integer): HBITMAP; override;
   end;
 
 var
@@ -222,6 +236,47 @@ end;
 function TLWWidgetSet.DestroyTimer(TimerHandle: TLCLHandle): boolean;
 begin
   Result := LWDestroyTimer(TimerHandle);
+end;
+
+function TLWWidgetSet.DeleteObject(GDIObject: HGDIOBJ): Boolean;
+begin
+  Result := LWVD.DeleteObject(GDIObject);
+end;
+
+function TLWWidgetSet.RawImage_CreateBitmaps(const ARawImage: TRawImage;
+  out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean;
+begin
+  Result := LWVD.RawImage_CreateBitmaps(ARawImage, ABitmap, AMask, ASkipMask);
+end;
+
+function TLWWidgetSet.RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+  out ADesc: TRawImageDescription): Boolean;
+begin
+  Result := LWVD.RawImage_DescriptionFromBitmap(ABitmap, ADesc);
+end;
+
+function TLWWidgetSet.RawImage_DescriptionFromDevice(ADC: HDC;
+  out ADesc: TRawImageDescription): Boolean;
+begin
+  Result := LWVD.RawImage_DescriptionFromDevice(ADC, ADesc);
+end;
+
+function TLWWidgetSet.RawImage_FromBitmap(out ARawImage: TRawImage;
+  ABitmap, AMask: HBITMAP; ARect: PRect): Boolean;
+begin
+  Result := LWVD.RawImage_FromBitmap(ARawImage, ABitmap, AMask, ARect);
+end;
+
+function TLWWidgetSet.CreateBitmap(Width, Height: Integer;
+  Planes, BitCount: Longint; BitmapBits: Pointer): HBITMAP;
+begin
+  Result := LWVD.CreateBitmap(Width, Height, Planes, BitCount, BitmapBits);
+end;
+
+function TLWWidgetSet.CreateCompatibleBitmap(DC: HDC;
+  Width, Height: Integer): HBITMAP;
+begin
+  Result := LWVD.CreateCompatibleBitmap(DC, Width, Height);
 end;
 
 procedure LWSetVirtualScreen(AWidth, AHeight: Integer);

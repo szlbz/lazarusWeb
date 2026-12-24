@@ -37,12 +37,12 @@
     为每个用到的数据集建一个 TfrDBDataSet（名字 = 模板里的名字），
     挂在报表同一个 Owner 下，数据由宿主注册的 TLWLazReportData 提供。
 
-  四、必须 win32 控件集 + 真实 widgetset
-    LazReport 的 PDF 导出（fcl-pdf）与 GDI 文字度量要真实画布；本 demo
-    与 fastreport 一样用 --ws=win32 构建，.lpr 里调
-    LWProxyUseRealWidgetSet(True)；所有排版/渲染在本单元的一把全局锁
-    里串行（LazReport 的 CurReport / frVariables / 字体缓存都是进程级
-    全局状态）。
+  四、必须真实控件集（不能用 nogui）+ 真实 widgetset
+    LazReport 的 PDF 导出（fcl-pdf）与文字度量要真实画布；本 demo 不写死
+    LCLWidgetType，按宿主平台默认的真实控件集构建（Windows win32 / Linux
+    gtk2 / macOS cocoa），.lpr 里调 LWProxyUseRealWidgetSet(True)；
+    所有排版/渲染在本单元的一把全局锁里串行（LazReport 的 CurReport /
+    frVariables / 字体缓存都是进程级全局状态）。
 
   五、几个必须关掉/绕开的东西
     * ShowProgress := False，且 frProgressForm.Timer1.OnTimer := nil：

@@ -18,7 +18,7 @@ unit lwvirtualws;
 interface
 
 uses
-  Classes, SysUtils, Math, Types, Graphics, LCLType, InterfaceBase;
+  Classes, SysUtils, Math, Types, Graphics, GraphType, LCLType, InterfaceBase;
 
 type
   TLWVirtualDisplay = class
@@ -52,6 +52,21 @@ type
     function DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor;
     procedure DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt; AColor: TColor);
     procedure DCRedraw(CanvasHandle: HDC);
+    { 虚拟位图：给 nogui / GUI 工作线程补上 RawImage 链，
+      否则 TBitBtn/TSpeedButton 带 Glyph、TImageList 等会抛
+      "Failed to get raw image description from bitmap" }
+    function DeleteObject(GDIObject: HGDIOBJ): Boolean;
+    function RawImage_CreateBitmaps(const ARawImage: TRawImage;
+      out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean;
+    function RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+      out ADesc: TRawImageDescription): Boolean;
+    function RawImage_DescriptionFromDevice(ADC: HDC;
+      out ADesc: TRawImageDescription): Boolean;
+    function RawImage_FromBitmap(out ARawImage: TRawImage;
+      ABitmap, AMask: HBITMAP; ARect: PRect): Boolean;
+    function CreateBitmap(Width, Height: Integer; Planes, BitCount: Longint;
+      BitmapBits: Pointer): HBITMAP;
+    function CreateCompatibleBitmap(DC: HDC; Width, Height: Integer): HBITMAP;
   end;
 
   { 供 GUI 档工作线程的 TLWVirtualWS 继承：只实现虚拟显示/画布/字体部分，
@@ -85,6 +100,19 @@ type
     function DCGetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt): TColor; override;
     procedure DCSetPixel(CanvasHandle: HDC; X: LongInt; Y: LongInt; AColor: TColor); override;
     procedure DCRedraw(CanvasHandle: HDC); override;
+    { 虚拟位图（同上，见 lwvirtualws 实现说明） }
+    function DeleteObject(GDIObject: HGDIOBJ): Boolean; override;
+    function RawImage_CreateBitmaps(const ARawImage: TRawImage;
+      out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean; override;
+    function RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+      out ADesc: TRawImageDescription): Boolean; override;
+    function RawImage_DescriptionFromDevice(ADC: HDC;
+      out ADesc: TRawImageDescription): Boolean; override;
+    function RawImage_FromBitmap(out ARawImage: TRawImage;
+      ABitmap, AMask: HBITMAP; ARect: PRect): Boolean; override;
+    function CreateBitmap(Width, Height: Integer; Planes, BitCount: Longint;
+      BitmapBits: Pointer): HBITMAP; override;
+    function CreateCompatibleBitmap(DC: HDC; Width, Height: Integer): HBITMAP; override;
   end;
 
 { 进程单例（初始化段已建好） }
@@ -98,14 +126,361 @@ function LWVDCurFontPx: Integer;
 
 implementation
 
+uses
+  intfgraphics;
+
 const
   LW_MONITOR_HANDLE = HMONITOR(1);
   MONITORINFOF_PRIMARY_LW = 1;
+
+type
+  { 虚拟位图：RawImage 链的最小内存实现。
+    图像统一存成 32 位 RGBA（字节序 R,G,B,A，自上而下）；
+    掩码位图的 Data 是每像素 1 字节（0/1）。 }
+  TLWVirtualBitmap = class
+  public
+    Handle: PtrUInt;
+    Width, Height: Integer;
+    IsMask: Boolean;
+    Data: TBytes;
+  end;
 
 var
   GVD: TLWVirtualDisplay = nil;
   GScreenW: Integer = 1920;
   GScreenH: Integer = 1080;
+  GVBitmaps: TList = nil;
+  GVBitmapLock: TRTLCriticalSection;
+  GVNextBmpHandle: PtrUInt = $4C570001;
+
+function LWVDescRGBA32(AW, AH: Integer): TRawImageDescription;
+begin
+  Result.Init_BPP32_R8G8B8A8_BIO_TTB(AW, AH);
+end;
+
+{ 调用方需已持有 GVBitmapLock }
+function LWVBmpFindLocked(AHandle: PtrUInt): TLWVirtualBitmap;
+var
+  i: Integer;
+begin
+  Result := nil;
+  if (AHandle = 0) or (GVBitmaps = nil) then Exit;
+  for i := 0 to GVBitmaps.Count - 1 do
+    if TLWVirtualBitmap(GVBitmaps[i]).Handle = AHandle then
+    begin
+      Result := TLWVirtualBitmap(GVBitmaps[i]);
+      Exit;
+    end;
+end;
+
+function LWVBmpAdd(ABmp: TLWVirtualBitmap): PtrUInt;
+begin
+  EnterCriticalSection(GVBitmapLock);
+  try
+    ABmp.Handle := GVNextBmpHandle;
+    Inc(GVNextBmpHandle);
+    GVBitmaps.Add(ABmp);
+    Result := ABmp.Handle;
+  finally
+    LeaveCriticalSection(GVBitmapLock);
+  end;
+end;
+
+{ TRawImage（任意字节序/位深/行序/调色板） -> 统一 RGBA32 / 掩码 } 
+function LWVConvertRawToBitmap(const ARawImage: TRawImage; AIsMask: Boolean;
+  out ABmp: TLWVirtualBitmap): Boolean;
+var
+  Src, Dst: TLazIntfImage;
+  Raw: TRawImage;
+  W, H, X, Y: Integer;
+  LS: TRawImageLineStarts;
+  Masked: Boolean;
+  SrcHasAlpha: Boolean;
+begin
+  Result := False;
+  ABmp := nil;
+  W := ARawImage.Description.Width;
+  H := ARawImage.Description.Height;
+  if (W <= 0) or (H <= 0) then Exit;
+  ABmp := TLWVirtualBitmap.Create;
+  try
+    ABmp.Width := W;
+    ABmp.Height := H;
+    ABmp.IsMask := AIsMask;
+    if AIsMask then
+    begin
+      SetLength(ABmp.Data, W * H);
+      if (ARawImage.Mask <> nil) and (ARawImage.Description.MaskBitsPerPixel > 0) then
+      begin
+        LS.Init(W, H, ARawImage.Description.MaskBitsPerPixel,
+          ARawImage.Description.MaskLineEnd, ARawImage.Description.LineOrder);
+        for Y := 0 to H - 1 do
+          for X := 0 to W - 1 do
+          begin
+            ARawImage.ReadMask(LS.GetPosition(X, Y), Masked);
+            if Masked then ABmp.Data[Y * W + X] := 1;
+          end;
+      end;
+    end
+    else
+    begin
+      SetLength(ABmp.Data, W * H * 4);
+      if (ARawImage.Data <> nil) and (ARawImage.DataSize > 0) then
+      begin
+        Src := TLazIntfImage.Create(ARawImage, False);
+        try
+          Dst := TLazIntfImage.Create(0, 0, []);
+          try
+            Dst.DataDescription := LWVDescRGBA32(W, H);
+            Dst.CopyPixels(Src);
+            Raw.Init;
+            Dst.GetRawImage(Raw);
+            if (Raw.Data = nil) or (Raw.DataSize < PtrUInt(W) * PtrUInt(H) * 4) then
+            begin
+              FreeAndNil(ABmp);
+              Exit;
+            end;
+            Move(Raw.Data^, ABmp.Data[0], PtrUInt(W) * PtrUInt(H) * 4);
+            SrcHasAlpha := ARawImage.Description.AlphaPrec <> 0;
+            if not SrcHasAlpha then
+              for Y := 0 to H - 1 do
+                for X := 0 to W - 1 do
+                  ABmp.Data[(Y * W + X) * 4 + 3] := 255;
+          finally
+            Dst.Free;
+          end;
+        finally
+          Src.Free;
+        end;
+      end
+      else
+      begin
+        { 无像素数据的虚位图：按不透明黑处理 }
+        for Y := 0 to H - 1 do
+          for X := 0 to W - 1 do
+            ABmp.Data[(Y * W + X) * 4 + 3] := 255;
+      end;
+    end;
+    Result := True;
+  except
+    FreeAndNil(ABmp);
+    Result := False;
+  end;
+end;
+
+function TLWVirtualDisplay.CreateBitmap(Width, Height: Integer;
+  Planes, BitCount: Longint; BitmapBits: Pointer): HBITMAP;
+var
+  Bmp: TLWVirtualBitmap;
+  W, H, X, Y: Integer;
+  RowIn: PByte;
+  RowStride: PtrUInt;
+begin
+  Result := 0;
+  W := Width;
+  H := Height;
+  if (W <= 0) or (H <= 0) then Exit;
+  Bmp := TLWVirtualBitmap.Create;
+  try
+    Bmp.Width := W;
+    Bmp.Height := H;
+    if BitCount = 1 then
+    begin
+      { LCL 的 CreateMask 用 CreateBitmap(..., 1, 1, nil) 建临时掩码位图 }
+      Bmp.IsMask := True;
+      SetLength(Bmp.Data, W * H);
+      if BitmapBits <> nil then
+      begin
+        RowStride := ((W + 15) div 16) * 2; { Win32 单色 DDB 行按 WORD 对齐 }
+        for Y := 0 to H - 1 do
+        begin
+          RowIn := PByte(BitmapBits) + PtrUInt(Y) * RowStride;
+          for X := 0 to W - 1 do
+            if (RowIn[X shr 3] and (Byte(1) shl (X and 7))) <> 0 then
+              Bmp.Data[Y * W + X] := 1;
+        end;
+      end;
+    end
+    else
+    begin
+      Bmp.IsMask := False;
+      SetLength(Bmp.Data, W * H * 4);
+      for Y := 0 to H - 1 do
+        for X := 0 to W - 1 do
+          Bmp.Data[(Y * W + X) * 4 + 3] := 255;
+    end;
+  except
+    Bmp.Free;
+    Exit;
+  end;
+  Result := HBITMAP(LWVBmpAdd(Bmp));
+end;
+
+function TLWVirtualDisplay.CreateCompatibleBitmap(DC: HDC;
+  Width, Height: Integer): HBITMAP;
+begin
+  Result := CreateBitmap(Width, Height, 1, 32, nil);
+end;
+
+function TLWVirtualDisplay.DeleteObject(GDIObject: HGDIOBJ): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  if GVBitmaps = nil then Exit;
+  EnterCriticalSection(GVBitmapLock);
+  try
+    for i := GVBitmaps.Count - 1 downto 0 do
+      if TLWVirtualBitmap(GVBitmaps[i]).Handle = PtrUInt(GDIObject) then
+      begin
+        TLWVirtualBitmap(GVBitmaps[i]).Free;
+        GVBitmaps.Delete(i);
+        Result := True;
+        Exit;
+      end;
+  finally
+    LeaveCriticalSection(GVBitmapLock);
+  end;
+end;
+
+function TLWVirtualDisplay.RawImage_CreateBitmaps(const ARawImage: TRawImage;
+  out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean;
+var
+  ImgBmp, MaskBmp: TLWVirtualBitmap;
+begin
+  Result := False;
+  ABitmap := 0;
+  AMask := 0;
+  if not LWVConvertRawToBitmap(ARawImage, False, ImgBmp) then Exit;
+  ABitmap := HBitmap(LWVBmpAdd(ImgBmp));
+  if (not ASkipMask) and ARawImage.IsMasked(False) then
+  begin
+    MaskBmp := nil;
+    if LWVConvertRawToBitmap(ARawImage, True, MaskBmp) then
+      AMask := HBitmap(LWVBmpAdd(MaskBmp))
+    else
+    begin
+      DeleteObject(HGDIOBJ(ABitmap));
+      ABitmap := 0;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function TLWVirtualDisplay.RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+  out ADesc: TRawImageDescription): Boolean;
+var
+  Bmp: TLWVirtualBitmap;
+begin
+  Result := False;
+  ADesc.Init;
+  if GVBitmaps = nil then Exit;
+  EnterCriticalSection(GVBitmapLock);
+  try
+    Bmp := LWVBmpFindLocked(PtrUInt(ABitmap));
+    if (Bmp = nil) or Bmp.IsMask then Exit;
+    ADesc := LWVDescRGBA32(Bmp.Width, Bmp.Height);
+    Result := True;
+  finally
+    LeaveCriticalSection(GVBitmapLock);
+  end;
+end;
+
+function TLWVirtualDisplay.RawImage_DescriptionFromDevice(ADC: HDC;
+  out ADesc: TRawImageDescription): Boolean;
+begin
+  { 与 LCL 的 TWidgetSet.RawImage_QueryDescription 约定一致：设备描述里
+    也要给出单色/掩码面的布局，否则 riqfMono 会得到 BitsPerPixel=0 }
+  ADesc := LWVDescRGBA32(GScreenW, GScreenH);
+  ADesc.MaskBitsPerPixel := 1;
+  ADesc.MaskLineEnd := rileDWordBoundary;
+  ADesc.MaskBitOrder := riboBitsInOrder;
+  ADesc.MaskShift := 0;
+  Result := True;
+end;
+
+function TLWVirtualDisplay.RawImage_FromBitmap(out ARawImage: TRawImage;
+  ABitmap, AMask: HBITMAP; ARect: PRect): Boolean;
+var
+  Bmp, MBmp: TLWVirtualBitmap;
+  R: TRect;
+  W, H, X, Y: Integer;
+  SrcRow, DstRow, MaskRow: PByte;
+  Stride: PtrUInt;
+  MX, MY: Integer;
+begin
+  Result := False;
+  ARawImage.Init;
+  if GVBitmaps = nil then Exit;
+  EnterCriticalSection(GVBitmapLock);
+  try
+    try
+      Bmp := LWVBmpFindLocked(PtrUInt(ABitmap));
+      if (Bmp = nil) or Bmp.IsMask then Exit;
+      if ARect = nil then
+        R := Rect(0, 0, Bmp.Width, Bmp.Height)
+      else
+      begin
+        R := ARect^;
+        if R.Left < 0 then R.Left := 0;
+        if R.Top < 0 then R.Top := 0;
+        if R.Right > Bmp.Width then R.Right := Bmp.Width;
+        if R.Bottom > Bmp.Height then R.Bottom := Bmp.Height;
+        if R.Right < R.Left then R.Right := R.Left;
+        if R.Bottom < R.Top then R.Bottom := R.Top;
+      end;
+      W := R.Right - R.Left;
+      H := R.Bottom - R.Top;
+      if (W <= 0) or (H <= 0) then Exit;
+
+      ARawImage.Description := LWVDescRGBA32(W, H);
+      ARawImage.DataSize := PtrUInt(W) * PtrUInt(H) * 4;
+      GetMem(ARawImage.Data, ARawImage.DataSize);
+      for Y := 0 to H - 1 do
+      begin
+        SrcRow := @Bmp.Data[((R.Top + Y) * Bmp.Width + R.Left) * 4];
+        DstRow := ARawImage.Data + PtrUInt(Y) * PtrUInt(W) * 4;
+        Move(SrcRow^, DstRow^, PtrUInt(W) * 4);
+      end;
+
+      if AMask <> 0 then
+      begin
+        MBmp := LWVBmpFindLocked(PtrUInt(AMask));
+        if (MBmp <> nil) and MBmp.IsMask then
+        begin
+          ARawImage.Description.MaskBitsPerPixel := 1;
+          ARawImage.Description.MaskLineEnd := rileDWordBoundary;
+          ARawImage.Description.MaskBitOrder := riboBitsInOrder;
+          ARawImage.Description.MaskShift := 0;
+          Stride := GetBytesPerLine(W, 1, ARawImage.Description.MaskLineEnd);
+          ARawImage.MaskSize := Stride * PtrUInt(H);
+          GetMem(ARawImage.Mask, ARawImage.MaskSize);
+          FillChar(ARawImage.Mask^, ARawImage.MaskSize, 0);
+          for Y := 0 to H - 1 do
+          begin
+            MaskRow := ARawImage.Mask + PtrUInt(Y) * Stride;
+            for X := 0 to W - 1 do
+            begin
+              MX := R.Left + X;
+              MY := R.Top + Y;
+              if (MX < MBmp.Width) and (MY < MBmp.Height)
+              and (MBmp.Data[MY * MBmp.Width + MX] <> 0) then
+                MaskRow[X shr 3] := MaskRow[X shr 3] or (Byte(1) shl (X and 7));
+            end;
+          end;
+        end;
+      end;
+      Result := True;
+    except
+      ARawImage.FreeData;
+      ARawImage.Init;
+      Result := False;
+    end;
+  finally
+    LeaveCriticalSection(GVBitmapLock);
+  end;
+end;
 
 { 审计 4.6 中5：原为普通全局变量，工作线程并发 CreateFontIndirect 会互相
   覆盖（文本测量取值交错）。改为 threadvar：每个线程只读写自己的那份，
@@ -431,10 +806,63 @@ begin
   LWVD.DCRedraw(CanvasHandle);
 end;
 
+function TLWVirtualWSBase.DeleteObject(GDIObject: HGDIOBJ): Boolean;
+begin
+  Result := LWVD.DeleteObject(GDIObject);
+end;
+
+function TLWVirtualWSBase.RawImage_CreateBitmaps(const ARawImage: TRawImage;
+  out ABitmap, AMask: HBitmap; ASkipMask: Boolean): Boolean;
+begin
+  Result := LWVD.RawImage_CreateBitmaps(ARawImage, ABitmap, AMask, ASkipMask);
+end;
+
+function TLWVirtualWSBase.RawImage_DescriptionFromBitmap(ABitmap: HBITMAP;
+  out ADesc: TRawImageDescription): Boolean;
+begin
+  Result := LWVD.RawImage_DescriptionFromBitmap(ABitmap, ADesc);
+end;
+
+function TLWVirtualWSBase.RawImage_DescriptionFromDevice(ADC: HDC;
+  out ADesc: TRawImageDescription): Boolean;
+begin
+  Result := LWVD.RawImage_DescriptionFromDevice(ADC, ADesc);
+end;
+
+function TLWVirtualWSBase.RawImage_FromBitmap(out ARawImage: TRawImage;
+  ABitmap, AMask: HBITMAP; ARect: PRect): Boolean;
+begin
+  Result := LWVD.RawImage_FromBitmap(ARawImage, ABitmap, AMask, ARect);
+end;
+
+function TLWVirtualWSBase.CreateBitmap(Width, Height: Integer;
+  Planes, BitCount: Longint; BitmapBits: Pointer): HBITMAP;
+begin
+  Result := LWVD.CreateBitmap(Width, Height, Planes, BitCount, BitmapBits);
+end;
+
+function TLWVirtualWSBase.CreateCompatibleBitmap(DC: HDC;
+  Width, Height: Integer): HBITMAP;
+begin
+  Result := LWVD.CreateCompatibleBitmap(DC, Width, Height);
+end;
+
 initialization
+  InitCriticalSection(GVBitmapLock);
+  GVBitmaps := TList.Create;
   GVD := TLWVirtualDisplay.Create;
 
 finalization
   FreeAndNil(GVD);
+  if GVBitmaps <> nil then
+  begin
+    while GVBitmaps.Count > 0 do
+    begin
+      TObject(GVBitmaps[GVBitmaps.Count - 1]).Free;
+      GVBitmaps.Delete(GVBitmaps.Count - 1);
+    end;
+    FreeAndNil(GVBitmaps);
+  end;
+  DoneCriticalSection(GVBitmapLock);
 
 end.

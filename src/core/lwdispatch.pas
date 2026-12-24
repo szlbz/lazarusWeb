@@ -588,7 +588,17 @@ begin
   if C is TDBGrid then
   begin
     row := JGetInt(AReq, 'row', -1);
+    col := JGetInt(AReq, 'col', -1);
+    { 表头点击（OnTitleClick）只带 col 不带 row，不当作选中列变化 }
     if row < 0 then Exit;
+    { 当前列同步：点单元格/行时把浏览器所在的列写回 SelectedIndex，
+      LCL 的 SelectedIndex setter 会自动触发 OnColExit(old) / OnColEnter(new)，
+      处理器里读到的 SelectedIndex 也是浏览器点的那一列 }
+    if (col >= 0) and (col < TDBGrid(C).Columns.Count) then
+      try
+        TDBGrid(C).SelectedIndex := col;
+      except
+      end;
     if (TDBGrid(C).DataSource = nil) or (TDBGrid(C).DataSource.DataSet = nil) then Exit;
     ds := TDBGrid(C).DataSource.DataSet;
     if not ds.Active then Exit;
@@ -837,9 +847,11 @@ begin
   if (AEv = 'OnTitleClick') or (AEv = 'OnCellClick') then
     Result := C is TDBGrid
   else if AEv = 'OnItemClick' then
-    Result := C is TCheckGroup
+    Result := (C is TCheckGroup) or (C is TCheckListBox)
   else if AEv = 'OnValidate' then
-    Result := C is TValueListEditor;
+    Result := C is TValueListEditor
+  else if AEv = 'OnDropDown' then
+    Result := (C is TComboBox) or (C is TDBComboBox);
 end;
 
 function LWInvokeEvent(C: TComponent; const AEv: string; ARow, ACol: Integer): Boolean;
@@ -848,6 +860,8 @@ var
   M: TMethod;
   G: TDBGrid;
   col: TColumn;
+  item: TListItem;
+  node: TTreeNode;
 begin
   Result := False;
 
@@ -879,6 +893,64 @@ begin
     end;
   end;
 
+  { 多参事件：按真实签名类型化调用，不能按 TNotifyEvent 调。
+    浏览器把项序号放在 row 里传来（ListView/TreeView/CheckListBox），
+    与 LCL 的 Items/索引语义一致；越界/未带则 Item/Node 传 nil。 }
+  if (C is TListView) and (AEv = 'OnChange') then
+  begin
+    PP := GetPropInfo(C, AEv);
+    if (PP = nil) then Exit;
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    item := nil;
+    if (ARow >= 0) and (ARow < TListView(C).Items.Count) then
+      item := TListView(C).Items[ARow];
+    TLVChangeEvent(M)(C, item, ctState);
+    Exit(True);
+  end;
+  if (C is TListView) and (AEv = 'OnData') then
+  begin
+    PP := GetPropInfo(C, AEv);
+    if (PP = nil) then Exit;
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    item := nil;
+    if (ARow >= 0) and (ARow < TListView(C).Items.Count) then
+      item := TListView(C).Items[ARow];
+    TLVDataEvent(M)(C, item);
+    Exit(True);
+  end;
+  if (C is TTreeView) and (AEv = 'OnChange') then
+  begin
+    PP := GetPropInfo(C, AEv);
+    if (PP = nil) then Exit;
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    node := nil;
+    if (ARow >= 0) and (ARow < TTreeView(C).Items.Count) then
+      node := TTreeView(C).Items[ARow];
+    TTVChangedEvent(M)(C, node);
+    Exit(True);
+  end;
+  if (C is TCheckListBox) and (AEv = 'OnItemClick') then
+  begin
+    PP := GetPropInfo(C, AEv);
+    if (PP = nil) then Exit;
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    TCheckListClicked(M)(C, ARow);
+    Exit(True);
+  end;
+  if (C is TCustomGrid) and (AEv = 'OnButtonClick') then
+  begin
+    PP := GetPropInfo(C, AEv);
+    if (PP = nil) then Exit;
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    TOnSelectEvent(M)(C, ACol, ARow);
+    Exit(True);
+  end;
+
   { 按钮：走原生的 Click，而不是直接调 OnClick 方法指针。
     TCustomButton.Click 里有一句 "if ModalResult <> mrNone then
     Form.ModalResult := ModalResult"，这正是模态对话框点确定/取消后
@@ -903,10 +975,21 @@ begin
 
   PP := GetPropInfo(C, AEv);
   if (PP = nil) or (PP^.PropType^.Kind <> tkMethod) then Exit;
-  { 兜底：通用路径只调单参 (Sender) 事件。即使名字在白名单里，也不允许
-    把多参事件（某控件上同名的 OnValidate/OnItemClick 之类）按 TNotifyEvent
-    调用 —— 参数寄存器对不上会破坏栈 }
-  if GetTypeData(PP^.PropType)^.ParamCount <> 1 then Exit;
+  { TComboBox.OnDropDown：TNotifyEvent 单参，显式调用（不依赖 LWApplyValue
+    的 LCL setter 副作用；通用路径下也会命中，这里保留独立入口） }
+  if AEv = 'OnDropDown' then
+  begin
+    M := GetMethodProp(C, PP);
+    if not Assigned(M.Code) then Exit;
+    TNotifyEvent(M)(C);
+    Exit(True);
+  end;
+
+  { 兜底：通用路径只调单参 (Sender) 事件。本版 FPC 方法类型 RTTI 的
+    ParamCount 把隐藏 Self 也计入，单参 TNotifyEvent 是 2（不是 1）；
+    多参事件（ParamCount >= 3）仍在这里被拦下，由上面的类型化分支处理，
+    避免参数寄存器对不上破坏栈 }
+  if GetTypeData(PP^.PropType)^.ParamCount <> 2 then Exit;
   M := GetMethodProp(C, PP);
   if not Assigned(M.Code) then Exit;
   TNotifyEvent(M)(C);
@@ -1046,6 +1129,61 @@ begin
   end;
 end;
 
+type
+  TLWSavedEvent = record
+    Comp: TComponent;
+    Prop: PPropInfo;
+    Method: TMethod;
+  end;
+  TLWSavedEvents = array of TLWSavedEvent;
+
+{ 写回控件值前临时摘掉目标控件的全部事件处理器：
+  LCL 的 setter（TEdit.Text := / TCheckBox.Checked := / TPageControl.ActivePage :=
+  / TDBGrid.SelectedIndex := …）会直接回调已挂的 OnChange/OnClick 等方法，
+  不摘掉的话同一次请求里 setter 调一遍、LWInvokeEvent 显式调一遍 —— 业务
+  处理器执行两次。摘掉后由 LWInvokeEvent 统一调用一次；OnColEnter/OnColExit
+  依赖 ApplyGridPos 的 SelectedIndex 写回自动触发，所以恢复放在 ApplyGridPos
+  之前、显式派发之前。返回的数组用 LWRestoreEvents 还原。 }
+function LWSaveClearEvents(C: TComponent): TLWSavedEvents;
+var
+  PL: PPropList;
+  n, i: Integer;
+  M, nilM: TMethod;
+begin
+  Result := nil;
+  if C = nil then Exit;
+  nilM.Code := nil;
+  nilM.Data := nil;
+  n := GetPropList(C, PL);
+  if n <= 0 then Exit;
+  try
+    for i := 0 to n - 1 do
+      if PL^[i]^.PropType^.Kind = tkMethod then
+      begin
+        M := GetMethodProp(C, PL^[i]);
+        if Assigned(M.Code) then
+        begin
+          SetLength(Result, Length(Result) + 1);
+          Result[High(Result)].Comp := C;
+          Result[High(Result)].Prop := PL^[i];
+          Result[High(Result)].Method := M;
+          SetMethodProp(C, PL^[i], nilM);
+        end;
+      end;
+  finally
+    FreeMem(PL);
+  end;
+end;
+
+procedure LWRestoreEvents(const Saved: TLWSavedEvents);
+var
+  i: Integer;
+begin
+  for i := 0 to High(Saved) do
+    if Saved[i].Comp <> nil then
+      SetMethodProp(Saved[i].Comp, Saved[i].Prop, Saved[i].Method);
+end;
+
 function LWHandleEvent(S: TLWSession; AReq: TJSONObject; out AErr: string): TJSONObject;
 var
   c: TComponent;
@@ -1055,6 +1193,7 @@ var
   f: TCustomForm;
   ownerF: TComponent;
   pg: Integer;
+  saved: TLWSavedEvents;
 begin
   AErr := '';
   Result := nil;
@@ -1099,7 +1238,12 @@ begin
       传控件本身而非 id：准入校验需要据此确认快照控件与目标同窗体，
       且目标窗体处于 WebVisible（审计 3.2）。 }
     LWApplyFieldSnapshot(S, JGetObj(AReq, 'vals'), c);
-    LWApplyValue(c, AReq);
+    saved := LWSaveClearEvents(c);
+    try
+      LWApplyValue(c, AReq);
+    finally
+      LWRestoreEvents(saved);
+    end;
     LWApplyGridPos(c, AReq);
     { 分页/过滤是框架级事件（不是业务事件签名），直接改写运行时状态，
       下一轮序列化自然带出新的一页/过滤结果 }

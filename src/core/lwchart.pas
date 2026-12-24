@@ -71,6 +71,7 @@ type
     FCategories: TStrings;
     FSeries: TLWSeriesCollection;
     procedure SetCategories(AValue: TStrings);
+    procedure SetSeries(AValue: TLWSeriesCollection);
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -78,7 +79,7 @@ type
     property ChartType: TLWChartType read FChartType write FChartType default ctLine;
     property Title: string read FTitle write FTitle;
     property Categories: TStrings read FCategories write SetCategories;
-    property Series: TLWSeriesCollection read FSeries;   { 低危：去掉外部可替换集合的 write }
+    property Series: TLWSeriesCollection read FSeries write SetSeries;
     property Align;
     property Anchors;
     property BevelOuter;
@@ -168,6 +169,14 @@ end;
 procedure TLWChart.SetCategories(AValue: TStrings);
 begin
   FCategories.Assign(AValue);
+end;
+
+procedure TLWChart.SetSeries(AValue: TLWSeriesCollection);
+begin
+  { 供对象流读取 LFM 里的 Series（如 Series = <>）和运行期赋值使用：
+    只做内容复制，不替换 FSeries 实例，外部无法通过赋值换掉内部集合对象。 }
+  if (AValue <> nil) and (AValue <> FSeries) then
+    FSeries.Assign(AValue);
 end;
 
 initialization

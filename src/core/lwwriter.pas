@@ -32,6 +32,7 @@ interface
 uses
   Classes, SysUtils, Variants, Graphics, Controls, Forms, StdCtrls, ExtCtrls, ComCtrls,
   Grids, Menus, Buttons, MaskEdit, Spin, CheckLst, ValEdit, TypInfo, LCLProc, fpjson,
+  IntfGraphics, FPImage,
   EditBtn, GroupedEdit, DB, DBCtrls, DBGrids, lwbase, lwform, lwfileupload, lwdbnav, lwweb,
   lwchart, lwdbgrid, lwui, lwrlog, lwsidemenu, lwcaptcha, lwcamera, lwlang, lwdbtree,
   lwtreecols
@@ -66,6 +67,8 @@ type
     function ImageFingerprint(B: TBitmap): string;
     function ImageURI(AComp: TComponent; AGraphic: TGraphic): string;
     function BitmapDataURI(AComp: TComponent; B: TBitmap): string;
+    { ACropW>0 时只导出左侧 ACropW 像素（多态图取第一格） }
+    function GlyphURI(AComp: TComponent; B: TBitmap; ACropW: Integer = 0): string;
     function FindSideMenu(AForm: TCustomForm): TLWSideMenu;
     function StatusPanels(SB: TStatusBar): TJSONArray;
     function StatusInfo(SB: TStatusBar; AForm: TCustomForm): TJSONObject;
@@ -2154,7 +2157,8 @@ var
   i, j: Integer;
   pvComp: TComponent;
   ke: PLWKindEntry;
-  s: string;
+  s, uri: string;
+  gw: Integer;
 begin
   { 第三方登记的回调优先：命中且带回调时，节点字段完全由业务侧写，
     不再走下面的内建分支（内建分支里的类型强转会不成立） }
@@ -2495,6 +2499,35 @@ begin
       O.Add('btnkind', Ord(TBitBtn(C).Kind));
     except
       O.Add('btnkind', 0);
+    end;
+    { Glyph 位图（LFM 的 Glyph.Data 或运行期赋的图）-> PNG data URI。
+      有 Glyph 时 LCL 优先画它而不是 Kind 内置图标；NumGlyphs>1 是多态图
+      （横向拼接），浏览器端只显示第一格（正常态）。 }
+    if not TBitBtn(C).Glyph.Empty then
+    begin
+      { 多态图（NumGlyphs>1，横向拼接各态）由服务端裁好第一格再下发：
+        浏览器端只收到正常态这一幅，不依赖前端裁剪，也不会把整幅拼图
+        （含第二格文字/图案）当成图标显示 }
+      if (TBitBtn(C).NumGlyphs > 1) and
+        (TBitBtn(C).Glyph.Width >= TBitBtn(C).NumGlyphs) then
+      begin
+        gw := TBitBtn(C).Glyph.Width div TBitBtn(C).NumGlyphs;
+        uri := GlyphURI(C, TBitBtn(C).Glyph, gw);
+      end
+      else
+      begin
+        gw := TBitBtn(C).Glyph.Width;
+        uri := GlyphURI(C, TBitBtn(C).Glyph, 0);
+      end;
+      if uri <> '' then
+      begin
+        O.Add('glyph', uri);
+        O.Add('glyphw', gw);
+        O.Add('glyphh', TBitBtn(C).Glyph.Height);
+        O.Add('glyphnum', 1);
+        O.Add('glayout', Ord(TBitBtn(C).Layout));
+        O.Add('gspacing', TBitBtn(C).Spacing);
+      end;
     end;
   end
   else if AKind = 'speedbutton' then
@@ -2877,6 +2910,112 @@ begin
   Result := ImageURI(AComp, B);
 end;
 
+{ TBitBtn.Glyph -> 透明底 PNG data URI。
+  已带 alpha 的位图（PNG 来源）原样保留；否则按 LCL 的 tmAuto 规则把
+  透明色键抠透明：TransparentColor 为 clDefault/clNone 时取左下角像素
+  （TBitmap.RequestTransparentColor 同规则），命中的像素 alpha 置 0。
+  输出走会话图片缓存（指纹加 ':g'，与 ImageURI 的不透明版本区分）。 }
+function TLWWriter.GlyphURI(AComp: TComponent; B: TBitmap; ACropW: Integer): string;
+var
+  baseFp, fp: string;
+  canCache: Boolean;
+  ii, clip: TLazIntfImage;
+  png: TPortableNetworkGraphic;
+  ms: TMemoryStream;
+  x, y: Integer;
+  tc: TColor;
+  key, c: TFPColor;
+  hasAlpha: Boolean;
+begin
+  Result := '';
+  if (B = nil) or B.Empty then Exit;
+  canCache := Assigned(FImgCacheGet) and Assigned(FImgCachePut) and (AComp <> nil);
+  baseFp := '';
+  fp := '';
+  if canCache then
+  begin
+    baseFp := ImageFingerprint(B);
+    if baseFp <> '' then
+    begin
+      fp := baseFp + ':g';
+      if FImgCacheGet(AComp, fp, Result) then Exit;
+    end;
+  end;
+  try
+    ii := B.CreateIntfImage;
+    if ii = nil then Exit;
+    try
+      hasAlpha := False;
+      for y := 0 to ii.Height - 1 do
+      begin
+        for x := 0 to ii.Width - 1 do
+          if ii.Colors[x, y].Alpha < $FFFF then
+          begin
+            hasAlpha := True;
+            Break;
+          end;
+        if hasAlpha then Break;
+      end;
+      if (not hasAlpha) and (ii.Width > 0) and (ii.Height > 0) then
+      begin
+        tc := B.TransparentColor;
+        if (tc = clNone) or (tc = clDefault) then
+          key := ii.Colors[0, ii.Height - 1]
+        else
+          key := TColorToFPColor(tc);
+        for y := 0 to ii.Height - 1 do
+          for x := 0 to ii.Width - 1 do
+          begin
+            c := ii.Colors[x, y];
+            if (c.Red = key.Red) and (c.Green = key.Green) and (c.Blue = key.Blue) then
+            begin
+              c.Alpha := 0;
+              { 透明像素交替给两种 RGB：LCL 的 PNG 写出器发现"所有透明像素
+                同色"时会压成 RGB+tRNS（透明键），有些浏览器/图形环境不认
+                tRNS 就画成不透明色块；故意错开两种颜色迫使它写出带真正
+                alpha 通道的 RGBA PNG，透明才到处都生效 }
+              if ((x + y) and 1) <> 0 then
+              begin
+                c.Red := 0;
+                c.Green := 0;
+                c.Blue := 0;
+              end;
+              ii.Colors[x, y] := c;
+            end;
+          end;
+      end;
+      { 多态图只导出第一格（正常态）：裁掉右侧其它态，浏览器端按单幅渲染 }
+      clip := nil;
+      if (ACropW > 0) and (ACropW < ii.Width) then
+      begin
+        clip := TLazIntfImage.CreateCompatible(ii, ACropW, ii.Height);
+        clip.CopyPixels(ii, 0, 0);
+      end;
+      png := TPortableNetworkGraphic.Create;
+      ms := TMemoryStream.Create;
+      try
+        if clip <> nil then
+          png.LoadFromIntfImage(clip)
+        else
+          png.LoadFromIntfImage(ii);
+        png.SaveToStream(ms);
+        ms.Position := 0;
+        Result := 'data:image/png;base64,' + Base64FromStream(ms);
+      finally
+        png.Free;
+        ms.Free;
+        clip.Free;
+      end;
+    finally
+      ii.Free;
+    end;
+  except
+    Result := '';
+  end;
+  if canCache and (fp <> '') and (Result <> '') then
+    FImgCachePut(AComp, fp, Result);
+end;
+
 function TLWWriter.WriteSideItems(MI: TMenuItem): TJSONArray;
 var
   arr: TJSONArray;
@@ -3053,6 +3192,10 @@ begin
     arr.Add(WriteControl(c));
   end;
   o.Add('children', arr);
+  { 窗体级事件（OnShow/OnHide/OnActivate/OnDeactivate/OnClick…）：前端按 ev
+    列表判断要不要回传，之前窗体 JSON 没写 ev，$lwHas(formid,'OnShow')
+    永远为假，窗体事件全部不会触发 }
+  o.Add('ev', WriteEvents(AForm, False));
   Result := o;
 end;
 

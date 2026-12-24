@@ -256,7 +256,10 @@ begin
     (AName = 'OnColorChange') or
     { TLWHardware 的数据到达（TNotifyEvent，单参数，安全）。
       数据本身走 val 回写进控件的 Fields，事件里只读字段表 }
-    (AName = 'OnData');
+    (AName = 'OnData') or
+    { TComboBox 下拉列表展开（TNotifyEvent，单参数，安全）。浏览器端自绘
+      弹层展开时触发；业务可在处理器里动态填充 Items }
+    (AName = 'OnDropDown');
 end;
 
 function ColorIsSystem(C: TColor): Boolean;
