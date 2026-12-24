@@ -236,6 +236,10 @@ var LW = (function () {
         eseq: 0
     };
 
+    /* 当前活动窗体与激活返回栈（OnActivate/OnDeactivate 用） */
+    var LW_ACTIVE_FORM = -1;
+    var LW_FORM_PREV = [];
+
     /* ---------------- 工具 ---------------- */
 
     function log() {
@@ -371,6 +375,7 @@ var LW = (function () {
         r.py = Math.round(top);
         r.pw = Math.round(rc.width);
         r.open = true;
+        if ($lwHas(id, 'OnDropDown')) fire(id, 'OnDropDown');
     };
 
     /* 选中一项：写回文本（服务端确认的树补丁随后会覆盖成权威值），
@@ -1626,10 +1631,6 @@ var LW = (function () {
             case 'fileupload':
             case 'camera': {
                 var bic = '';
-                if (k === 'bitbtn' && node.btnkind > 0) {
-                    var BICONS = { 1: 'ok', 2: 'cancel', 3: 'help', 4: 'yes', 5: 'no', 6: 'close', 7: 'abort', 8: 'retry', 9: 'ignore', 10: 'all', 11: 'notoall', 12: 'yestoall' };
-                    if (BICONS[node.btnkind]) bic = ' lw-bic-' + BICONS[node.btnkind];
-                }
                 /* 相机与上传共用按钮外观：前者点开系统相机（.lw-cam 加镜头图标），
                    后者弹文件对话框。两者都不发 OnClick —— 服务端在文件落盘后
                    触发 OnUpload / OnCapture */
@@ -1638,6 +1639,33 @@ var LW = (function () {
                     : (k === 'camera' ? 'pickPhoto(\'' + id + '\')'
                         : '$lwBtnClick(\'' + id + '\',\'OnClick\')');
                 var camCls = (k === 'camera') ? ' lw-cam' : '';
+                if (k === 'bitbtn' && node.glyph) {
+                    /* TBitBtn.Glyph 位图（PNG data URI）：LCL 有 Glyph 时画 Glyph
+                       而不是 Kind 内置图标。NumGlyphs>1 是多态图横向拼接，这里
+                       只显示第一格（正常态）。glayout: 0 左 1 右 2 上 3 下。 */
+                    var gnum = node.glyphnum > 0 ? node.glyphnum : 1;
+                    var gtw = node.glyphw > 0 ? node.glyphw : 16;
+                    var gh = node.glyphh > 0 ? node.glyphh : 16;
+                    var gw = Math.max(1, Math.round(gtw / gnum));
+                    var gdir = node.glayout === 1 ? 'row-reverse'
+                        : (node.glayout === 2 ? 'column'
+                            : (node.glayout === 3 ? 'column-reverse' : 'row'));
+                    var gsp = (node.gspacing != null && node.gspacing >= 0) ? node.gspacing : 4;
+                    var gico = '<span class="lw-btn-ico" style="width:' + gw + 'px;height:' + gh +
+                        'px;background-size:' + (gnum > 1 ? ((gw * gnum) + 'px ' + gh + 'px') : '100% 100%') +
+                        ';background-image:url(' + node.glyph + ')"></span>';
+                    var gcap = (node.caption || node.acc)
+                        ? '<span class="lw-btn-txt" x-html="$lwCap(' + r + '.cap, ' + r + '.acc)"></span>' : '';
+                    return '<button type="button" class="lw-btn' + camCls + '" style="' + fs +
+                        'display:inline-flex;align-items:center;justify-content:center;padding:0 6px;' +
+                        'flex-direction:' + gdir + ';gap:' + gsp + 'px;" ' + dis +
+                        ' :class="' + r + '.down ? \'lw-btn-pressed\' : \'\'" @click="' + clickExp +
+                        '">' + gico + gcap + '</button>';
+                }
+                if (k === 'bitbtn' && node.btnkind > 0) {
+                    var BICONS = { 1: 'ok', 2: 'cancel', 3: 'help', 4: 'yes', 5: 'no', 6: 'close', 7: 'abort', 8: 'retry', 9: 'ignore', 10: 'all', 11: 'notoall', 12: 'yestoall' };
+                    if (BICONS[node.btnkind]) bic = ' lw-bic-' + BICONS[node.btnkind];
+                }
                 return '<button type="button" class="lw-btn' + bic + camCls + '" style="' + fs + '" ' + dis +
                     ' :class="' + r + '.down ? \'lw-btn-pressed\' : \'\'" @click="' + clickExp +
                     '" x-html="$lwCap(' + r + '.cap, ' + r + '.acc)"></button>';
@@ -1797,7 +1825,8 @@ var LW = (function () {
                 return '<div class="lw-list lw-boxed lw-clb">' +
                     '<template x-for="(t,i) in ' + r + '.items" :key="i">' +
                     '<label class="lw-cb lw-clb-item"><input type="checkbox" x-model="' + r + '.checked[i]" ' + dis +
-                    ' @change="' + evAttr(id, 'OnClickCheck', '{val:String(i), checked:' + r + '.checked.slice()}') + '" ' +
+                    ' @change="' + evAttr(id, 'OnClickCheck', '{val:String(i), checked:' + r + '.checked.slice()}') + '; ' +
+                    evAttr(id, 'OnItemClick', '{val:String(i), row:i}') + '" ' +
                     '@click="$lwSet(\'' + id + '\',\'idx\', i); ' + evAttr(id, 'OnClick', '{val:String(i)}') + '"/>' +
                     '<span x-text="t"></span></label></template></div>';
 
@@ -2062,6 +2091,9 @@ var LW = (function () {
         if (!r) return;
         r.idx = i;
         if ($lwHas(id, 'OnClick')) fire(id, 'OnClick', { val: String(i) });
+        /* TListView.OnChange(Sender; Item; Change) 两参以上，服务端类型化调用；
+           row 传项序号（与 TListView.Items 索引一致） */
+        if ($lwHas(id, 'OnChange')) fire(id, 'OnChange', { val: String(i), row: i });
     };
 
     /* TUpDown 上下箭头（坑 152）：本地先按 Increment 步进并夹 Min/Max
@@ -2245,7 +2277,10 @@ var LW = (function () {
         /* 乐观高亮：recno 是页内 1 基行号（服务端 WriteDBGrid 同一约定），
            先亮起来，服务端补丁回来再按权威值校准（不在本页会发 0 取消） */
         if (r) r.recno = row + 1;
-        fire(id, 'OnCellClick', { row: row, col: col || 0 });
+        var c = (col == null || col < 0) ? 0 : col;
+        /* DBGrid 点行/单元格都发 OnCellClick（col 带当前列），服务端
+           LWApplyGridPos 写回 SelectedIndex 时 LCL 自己触发 OnColExit/OnColEnter */
+        fire(id, 'OnCellClick', { row: row, col: c });
     }
 
     window.$lwDbRow = function (id, row, e) {
@@ -2466,7 +2501,11 @@ var LW = (function () {
                 el.classList.add('lw-sel');
                 /* VirtualTreeView 的节点带路径 id（如 "0.1.2"），回传 id；
                    TTreeView 没 id，沿用扁平序号（服务端按 Items 下标选中） */
-                if ($lwHas(id, 'OnClick')) fire(id, 'OnClick', { val: (nd.id != null ? String(nd.id) : String(tid)) });
+                /* TTreeView 的 OnChange(Sender; Node) 是两参事件：点选节点时
+                   先回传选中变化，再回传 OnClick；row 传扁平序号（= Items 索引） */
+                var tvVal = (nd.id != null ? String(nd.id) : String(tid));
+                if ($lwHas(id, 'OnChange')) fire(id, 'OnChange', { val: tvVal, row: tid });
+                if ($lwHas(id, 'OnClick')) fire(id, 'OnClick', { val: tvVal });
             });
         });
     }
@@ -2858,10 +2897,33 @@ var LW = (function () {
        否则浮窗会以设计期几何 + 标题栏先闪一下，异步回包再变平面/装饰层，
        空窗体尤其明显（看起来像"闪一下消失"）。visibility 不影响布局测量，
        buildForm 里的 getBoundingClientRect / offsetHeight 照常可用。 */
+    function lwEvHas(id, name) {
+        var evs = S.EV && S.EV[id];
+        return !!(evs && evs.indexOf(name) >= 0);
+    }
+
+    /* 窗体激活切换：旧活动窗发 OnDeactivate，新活动窗发 OnActivate；
+       旧窗体压栈，关闭当前活动窗时恢复到上一个仍存在的窗体 */
+    function lwFormActivate(id) {
+        if (LW_ACTIVE_FORM === id) return;
+        var prev = LW_ACTIVE_FORM;
+        LW_ACTIVE_FORM = id;
+        if (prev !== -1 && S.forms[prev]) {
+            LW_FORM_PREV.push(prev);
+            if (lwEvHas(prev, 'OnDeactivate')) fire(prev, 'OnDeactivate');
+        }
+        if (lwEvHas(id, 'OnActivate')) fire(id, 'OnActivate');
+    }
+
     function lwRevealForm(fm) {
         if (!fm || !fm.el) return;
         fm.el.style.visibility = '';
         if (fm.mask) fm.mask.style.visibility = '';
+        if (!fm.__shown) {
+            fm.__shown = true;
+            if (lwEvHas(fm.f.id, 'OnShow')) fire(fm.f.id, 'OnShow');
+        }
+        lwFormActivate(fm.f.id);
     }
 
     /* 拆掉已套用的模板装饰层。控件从未被搬动（两种模式都保持 LFM
@@ -3909,6 +3971,8 @@ var LW = (function () {
             win.style.zIndex = top + 1;
         });
 
+        win.addEventListener('mousedown', function () { lwFormActivate(f.id); }, true);
+
         S.forms[f.id] = {
             el: win, body: kids, bodyEl: body, f: f, mask: maskEl,
             sideSig: f.sidemenu ? smSig(f.sidemenu) : ''
@@ -3960,6 +4024,23 @@ var LW = (function () {
     function closeFormWin(id) {
         var fm = S.forms[id];
         if (!fm) return;
+        /* 先触发窗体级 OnDeactivate / OnHide（此时控件状态与值快照还完整） */
+        if (fm.__shown) {
+            if (String(LW_ACTIVE_FORM) === String(id)) {
+                if (lwEvHas(id, 'OnDeactivate')) fire(id, 'OnDeactivate');
+                LW_ACTIVE_FORM = -1;
+                var next = -1;
+                while (LW_FORM_PREV.length) {
+                    var cand = LW_FORM_PREV.pop();
+                    if (String(cand) !== String(id) && S.forms[cand]) { next = cand; break; }
+                }
+                if (next !== -1) {
+                    LW_ACTIVE_FORM = next;
+                    if (lwEvHas(next, 'OnActivate')) fire(next, 'OnActivate');
+                }
+            }
+            if (lwEvHas(id, 'OnHide')) fire(id, 'OnHide');
+        }
         /* 先递归销毁子节点状态，再摘 DOM */
         (fm.f.children || []).forEach(function (n) { destroyNode(n.id); });
         delete S.K[id]; delete S.ND[id]; delete S.EV[id]; delete S.E[id];

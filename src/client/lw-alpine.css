@@ -1258,6 +1258,20 @@ html[data-lw-layout="mobile"] .lw-theme-fab {
 /* 工具条流式布局里的按钮保持自然尺寸 */
 .lw-n.lw-flow > .lw-btn { display: inline-block; width: auto; height: auto; }
 
+/* TBitBtn.Glyph 位图图标：PNG data URI 作背景，固定设计像素尺寸；多态图
+   （NumGlyphs>1）由内联 background-size 拉伸成整张、只露第一格 */
+.lw-btn-ico {
+    display: inline-block;
+    flex: none;
+    background-repeat: no-repeat;
+    background-position: 0 0;
+}
+.lw-btn-txt {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 /* TBitBtn.Kind 图标字符 */
 .lw-btn.lw-bic-ok::before, .lw-btn.lw-bic-yes::before, .lw-btn.lw-bic-all::before,
 .lw-btn.lw-bic-yestoall::before { content: "\2713\00A0"; font-weight: bold; }

@@ -1,10 +1,13 @@
 /* lazarusWeb PWA Service Worker
-   规则：静态资源缓存优先；页面导航网络优先；会话 API 一律不走缓存。 */
+   规则：页面导航与运行时资源（/lw/、/ext/）网络优先、离线回退缓存；
+   会话 API 一律不走缓存。运行时资源不能缓存优先 —— 服务端 lw*.js/css
+   已禁缓存，SW 若优先返回旧副本会让改版后的前端永远对不上服务端。 */
 'use strict';
 
 var LW_SW_URL = new URL(self.location.href);
 var LW_VER = LW_SW_URL.searchParams.get('v') || '1';
-var LW_CACHE = 'lw-pwa-' + LW_VER;
+/* r2：缓存策略从"缓存优先"改为"网络优先"，换名让旧缓存整套作废 */
+var LW_CACHE = 'lw-pwa-' + LW_VER + '-r2';
 var LW_SW_BASE = self.location.pathname.replace(/sw\.js$/, '');
 var LW_APP_BASE = LW_SW_BASE.replace(/lw\/?$/, '') || '/';
 var LW_SHELL = LW_APP_BASE;
@@ -87,16 +90,18 @@ self.addEventListener('fetch', function (event) {
   }
 
   if (path.indexOf('/ext/') === 0 || path.indexOf('/lw/') === 0) {
+    /* 网络优先：服务端对运行时资源禁缓存，这里也先取网络并顺手更新
+       离线副本；只有断网时才回退缓存。原先缓存优先会让旧 lw*.js/css 在
+       浏览器里长期滞留，改了前端也看不到效果 */
     event.respondWith(
-      caches.match(req).then(function (hit) {
-        if (hit) return hit;
-        return fetch(req).then(function (resp) {
-          if (resp && resp.ok && resp.type === 'basic') {
-            var copy = resp.clone();
-            caches.open(LW_CACHE).then(function (c) { c.put(req, copy); });
-          }
-          return resp;
-        });
+      fetch(req).then(function (resp) {
+        if (resp && resp.ok && resp.type === 'basic') {
+          var copy = resp.clone();
+          caches.open(LW_CACHE).then(function (c) { c.put(req, copy); });
+        }
+        return resp;
+      }).catch(function () {
+        return caches.match(req);
       })
     );
   }

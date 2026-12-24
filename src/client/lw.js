@@ -59,6 +59,10 @@ var LW = (function () {
         eseq: 0
     };
 
+    /* 当前活动窗体与激活返回栈（OnActivate/OnDeactivate 用） */
+    var LW_ACTIVE_FORM = -1;
+    var LW_FORM_PREV = [];
+
     /* ---------------- 工具 ---------------- */
 
     function log() {
@@ -887,6 +891,18 @@ var LW = (function () {
                     cfg.allowDepress = node.allowup !== false;
                     cfg.pressed = !!node.down;
                 }
+                if (k === 'bitbtn' && node.glyph) {
+                    /* TBitBtn.Glyph 位图（PNG data URI）：有 Glyph 时优先画它，
+                       不再叠加 Kind 内置符号。numGlyphs>1 是多态横向拼接图，
+                       只显示第一格（正常态）；尺寸与 glayout 由服务端下发。 */
+                    cfg.icon = node.glyph;
+                    cfg.iconAlign = node.glayout === 1 ? 'right'
+                        : (node.glayout === 2 ? 'top' : (node.glayout === 3 ? 'bottom' : 'left'));
+                    c = Ext.create('Ext.button.Button', cfg);
+                    addTo(c, ct);
+                    lwFixBtnGlyph(c, node);
+                    return c;
+                }
                 if (k === 'bitbtn' && node.btnkind > 0) {
                     /* TBitBtn.Kind -> 浏览器端图标按钮（见 lw.css 的 lw-bic-*） */
                     var BICONS = { 1: 'ok', 2: 'cancel', 3: 'help', 4: 'yes', 5: 'no',
@@ -1091,7 +1107,11 @@ var LW = (function () {
                 cfg.valueField = 'text';
                 cfg.editable = node.editable !== false;
                 cfg.value = node.text || (node.items && node.index >= 0 ? node.items[node.index] : '');
-                return addTo(Ext.create('Ext.form.field.ComboBox', cfg), ct);
+                c = addTo(Ext.create('Ext.form.field.ComboBox', cfg), ct);
+                if ((node.ev || []).indexOf('OnDropDown') >= 0) {
+                    c.on('expand', function () { fire(node, 'OnDropDown'); });
+                }
+                return c;
 
             case 'listbox':
                 return addTo(buildList(node, cfg), ct);
@@ -1199,6 +1219,8 @@ var LW = (function () {
                             checked: boxes.map(function (x) { return !!x.checked; })
                         });
                         fire(node, 'OnClick', { val: String(i) });
+                        if ((node.ev || []).indexOf('OnItemClick') >= 0)
+                            fire(node, 'OnItemClick', { val: String(i), row: i });
                     });
                     wrap.add(b);
                     boxes.push(b);
@@ -2355,6 +2377,73 @@ var LW = (function () {
         lwAddBackdrop(win, tpl);
     }
 
+    /* TBitBtn.Glyph：Ext 按钮的 icon 元素默认 16x16；按服务端下发的实际
+       像素尺寸改宽高，多态图（NumGlyphs>1）用背景图只露第一格。 */
+    function lwFixBtnGlyph(btn, node) {
+        var fix = function () {
+            try {
+                var iel = btn.el && btn.el.dom ? btn.el.dom.querySelector('.x-btn-icon-el') : null;
+                if (!iel) return;
+                var num = node.glyphnum > 0 ? node.glyphnum : 1;
+                var total = node.glyphw > 0 ? node.glyphw : 16;
+                var gw = Math.max(1, Math.round(total / num));
+                var gh = node.glyphh > 0 ? node.glyphh : 16;
+                iel.style.width = gw + 'px';
+                iel.style.height = gh + 'px';
+                if (num > 1) {
+                    iel.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+                    iel.style.background = 'url("' + node.glyph + '") no-repeat 0 0';
+                    iel.style.backgroundSize = (gw * num) + 'px ' + gh + 'px';
+                }
+            } catch (e) { }
+        };
+        if (btn.rendered) fix(); else btn.on('afterrender', fix);
+    }
+
+    function extEvHas(id, name) {
+        var n = S.nodes && S.nodes[id];
+        return !!(n && n.ev && n.ev.indexOf(name) >= 0);
+    }
+
+    function extFormActivate(id) {
+        if (LW_ACTIVE_FORM === id) return;
+        var prev = LW_ACTIVE_FORM;
+        LW_ACTIVE_FORM = id;
+        if (prev !== -1 && S.forms[prev]) {
+            LW_FORM_PREV.push(prev);
+            if (extEvHas(prev, 'OnDeactivate')) fire(S.nodes[prev], 'OnDeactivate');
+        }
+        if (extEvHas(id, 'OnActivate')) fire(S.nodes[id], 'OnActivate');
+    }
+
+    function extFormShown(f, win) {
+        if (!win.__lwShown) {
+            win.__lwShown = true;
+            if (extEvHas(f.id, 'OnShow')) fire(S.nodes[f.id] || f, 'OnShow');
+        }
+        extFormActivate(f.id);
+    }
+
+    /* 窗体从服务端下发列表消失 / 被关闭时触发 OnDeactivate + OnHide */
+    function extFormHide(id) {
+        var w = S.forms[id];
+        if (!w || !w.__lwShown) return;
+        if (String(LW_ACTIVE_FORM) === String(id)) {
+            if (extEvHas(id, 'OnDeactivate')) fire(S.nodes[id], 'OnDeactivate');
+            LW_ACTIVE_FORM = -1;
+            var next = -1;
+            while (LW_FORM_PREV.length) {
+                var cand = LW_FORM_PREV.pop();
+                if (String(cand) !== String(id) && S.forms[cand]) { next = cand; break; }
+            }
+            if (next !== -1) {
+                LW_ACTIVE_FORM = next;
+                if (extEvHas(next, 'OnActivate')) fire(S.nodes[next], 'OnActivate');
+            }
+        }
+        if (extEvHas(id, 'OnHide')) fire(S.nodes[id], 'OnHide');
+    }
+
     function buildForm(f) {
         var win = S.forms[f.id];
         if (win) return win;
@@ -2394,6 +2483,9 @@ var LW = (function () {
         S.forms[f.id] = win;
         S.comps[f.id] = win;
         S.nodes[f.id] = f;
+        try {
+            win.el.dom.addEventListener('mousedown', function () { extFormActivate(f.id); }, true);
+        } catch (e) { }
 
         var menu = buildMenu(f.menu);
         if (menu) win.addDocked(menu);
@@ -2439,6 +2531,7 @@ var LW = (function () {
             if (mode === 'flat') lwMakeFlat(win, tpl);
             else if (tpl) lwAddBackdrop(win, tpl);
             win.el.setStyle('visibility', '');
+            extFormShown(f, win);
         });
         /* Ext 的 height 含标题栏，LCL 的 ClientHeight 不含；
            把差值补回去，让窗口 body 的坐标空间与 LCL 客户区一致 */
@@ -2646,6 +2739,9 @@ var LW = (function () {
                 if (prev.value !== n.value && !(cmp.hasFocus && cmp.hasFocus())) cmp.setValue(n.value);
             } else if (n.kind === 'combo') {
                 if (prev.text !== n.text && !(cmp.hasFocus && cmp.hasFocus())) cmp.setValue(n.text || '');
+                if (JSON.stringify(prev.items) !== JSON.stringify(n.items) && cmp.getStore) {
+                    cmp.getStore().loadData((n.items || []).map(function (t) { return { text: t }; }));
+                }
             } else if (n.kind === 'dblookup') {
                 /* 服务端把"当前键"写在 key 上；键变了才改，避免打断用户选择 */
                 if (prev.key !== n.key && !(cmp.hasFocus && cmp.hasFocus())) {
@@ -3016,8 +3112,8 @@ var LW = (function () {
         var isField = FIELD_KINDS.indexOf(node.kind) >= 0;
 
         if (has('OnClick')) {
-            if (node.kind === 'tree') {
-                /* 树的点击在下面用 itemclick 单独绑：要回传节点 id */
+            if (node.kind === 'tree' || node.kind === 'listview') {
+                /* 树/ListView 的点击在下面用 itemclick 单独绑 */
             } else if (node.kind === 'button' || node.kind === 'bitbtn' || node.kind === 'speedbutton' || node.kind === 'toolbutton') {
                 cmp.on('click', function () { fire(node, 'OnClick'); });
             } else if (node.kind === 'fileupload' || node.kind === 'camera') {
@@ -3054,12 +3150,32 @@ var LW = (function () {
             cmp.on('select', function (grid, rec) { fire(node, 'OnSelect', { val: String(rec.get('text')) }); });
         }
 
-        /* TTreeView / VirtualTreeView 的 OnClick：itemclick 回传节点 id，
-           服务端 LWApplyGridPos 按 id（或 TTreeView 的序号）选中节点 */
-        if (node.kind === 'tree' && has('OnClick')) {
+        /* TTreeView / VirtualTreeView 的 OnClick / OnChange：
+           itemclick 回传节点 id，服务端 LWApplyGridPos 按 id（或 TTreeView 的序号）
+           选中节点；OnChange(Sender; Node) 是两参事件，row 传节点扁平序号 */
+        if (node.kind === 'tree' && (has('OnClick') || has('OnChange'))) {
             cmp.on('itemclick', function (dv, rec) {
                 var id = rec && rec.get ? rec.get('id') : null;
-                fire(node, 'OnClick', { val: id != null ? String(id) : '' });
+                var sval = id != null ? String(id) : '';
+                if (has('OnChange')) {
+                    var ri = parseInt(sval, 10);
+                    fire(node, 'OnChange', { val: sval, row: isNaN(ri) ? -1 : ri });
+                }
+                if (has('OnClick')) fire(node, 'OnClick', { val: sval });
+            });
+        }
+
+        /* TListView：行点击回传 OnClick（val=项序号）与 OnChange（两参事件，
+           row=项序号，服务端按 TListView.Items[row] 取 Item） */
+        if (node.kind === 'listview') {
+            cmp.on('itemclick', function (dv, rec) {
+                var idx = rec && rec.get ? rec.get('lwRow') : -1;
+                if (idx == null || idx < 0) {
+                    try { idx = dv.getStore().indexOf(rec); } catch (e0) { idx = -1; }
+                }
+                if (idx < 0) return;
+                if (has('OnClick')) fire(node, 'OnClick', { val: String(idx) });
+                if (has('OnChange')) fire(node, 'OnChange', { val: String(idx), row: idx });
             });
         }
 
@@ -3124,6 +3240,7 @@ var LW = (function () {
         Object.keys(S.forms).forEach(function (id) {
             if (!seen[id]) {
                 var w = S.forms[id];
+                try { extFormHide(id); } catch (eH) { }
                 delete S.forms[id];
                 delete S.comps[id];
                 try { w.close(); w.destroy(); } catch (e) { }
@@ -3388,6 +3505,7 @@ var LW = (function () {
         } else if (cmd.type === 'closeform') {
             var w = S.forms[cmd.id];
             if (w) {
+                try { extFormHide(cmd.id); } catch (eH) { }
                 delete S.forms[cmd.id];
                 try { w.close(); w.destroy(); } catch (e) { }
             }
